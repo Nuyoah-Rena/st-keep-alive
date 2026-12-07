@@ -1,13 +1,10 @@
 /**
  * st-keep-alive — SillyTavern 前端扩展
  *
- * 主方案（需要同仓库的服务端插件 server/index.mjs）：
+ * 需要同仓库的服务端插件 server/index.mjs：
  *   拦截酒馆发往生成接口的请求 → 交给服务端插件托管 → 手机切后台 / 断网时生成照常在服务器上跑完
  *   → 回到前台后按字节偏移续传，酒馆原生逻辑（正则、世界书、自动保存）照常工作
  *   → 完成后由服务器推送 Bark。全程不碰音频，不影响看视频听歌。
- *
- * 后备方案（服务端插件不可用时）：
- *   可选的「近乎静音音频」保活 + 前端发 Bark。音频会和其他 App 的声音互相打断，默认关闭。
  */
 
 const MODULE = 'ios_keep_alive_bark';
@@ -22,11 +19,9 @@ const TARGETS = new Set([
 
 const DEFAULTS = Object.freeze({
     enabled: true,
-    hostOnServer: true,        // 服务端托管（主方案）
+    hostOnServer: true,        // 服务端托管
     ignoreQuiet: true,         // 静默生成（摘要等）不推送
     wakeLock: true,            // 前台时阻止自动锁屏
-    audioMode: 'off',          // 后备：'off' | 'ambient' | 'playback'
-    maxMinutes: 15,            // 后备音频的兜底时长
     barkEnabled: false,
     barkServer: 'https://api.day.app',
     barkKey: '',
@@ -36,8 +31,10 @@ const DEFAULTS = Object.freeze({
     barkSound: '',
     barkLevel: 'active',
     barkOpenUrl: true,
-    barkOnStop: false,
 });
+
+/** 旧版本留下的设置项（已移除的音频后备方案），读到就删掉 */
+const LEGACY_KEYS = ['audioMode', 'maxMinutes', 'barkOnStop', 'onlyOnIOS'];
 
 const ctx = () => SillyTavern.getContext();
 const originalFetch = window.fetch.bind(window);
@@ -55,6 +52,7 @@ function settings() {
     if (settingsRef && store[MODULE] === settingsRef) return settingsRef;
     const obj = store[MODULE] && typeof store[MODULE] === 'object' ? store[MODULE] : {};
     for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in obj)) obj[k] = v;
+    for (const k of LEGACY_KEYS) delete obj[k];
     store[MODULE] = settingsRef = obj;
     return obj;
 }
@@ -77,15 +75,13 @@ const state = {
     genType: '',
     hostedThisGen: false,
     startedAt: 0,
-    wentHidden: false,
-    timer: null,
 };
 
 /** 正在续传的托管流，回到前台时要逐个踢一下 */
 const liveStreams = new Set();
 
 /* ================================================================== */
-/* 主方案：服务端托管 + 断线续传                                        */
+/* 服务端托管 + 断线续传                                                */
 /* ================================================================== */
 
 function waitVisible() {
@@ -320,72 +316,6 @@ function reportVisibility() {
 }
 
 /* ================================================================== */
-/* 后备方案：近乎静音的音频（仅在服务端插件不可用时有意义）               */
-/* ================================================================== */
-
-let audioEl = null;
-let audioUnlocked = false;
-
-function makeQuietWavUrl() {
-    const rate = 8000, n = rate * 2;
-    const buf = new ArrayBuffer(44 + n * 2);
-    const v = new DataView(buf);
-    const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE');
-    w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-    w(36, 'data'); v.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
-    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
-}
-
-function getAudio() {
-    if (audioEl) return audioEl;
-    audioEl = document.createElement('audio');
-    audioEl.src = makeQuietWavUrl();
-    audioEl.loop = true;
-    audioEl.setAttribute('playsinline', '');
-    audioEl.style.display = 'none';
-    document.body.appendChild(audioEl);
-    return audioEl;
-}
-
-function applyAudioSession(mode) {
-    if (!('audioSession' in navigator)) return;
-    try { navigator.audioSession.type = mode; } catch { /* ignore */ }
-}
-
-function installAudioUnlock() {
-    const unlock = async () => {
-        const s = settings();
-        if (audioUnlocked || !s.enabled || s.audioMode === 'off') return;
-        try {
-            applyAudioSession(s.audioMode);
-            const a = getAudio();
-            a.muted = true;
-            await a.play();
-            a.pause();
-            a.muted = false;
-            audioUnlocked = true;
-        } catch { /* retry next gesture */ }
-    };
-    ['touchend', 'click', 'keydown'].forEach(t => document.addEventListener(t, unlock, true));
-}
-
-async function startAudio() {
-    const mode = settings().audioMode;
-    if (mode === 'off') return;
-    applyAudioSession(mode);
-    try { await getAudio().play(); } catch (e) { console.warn(LOG, 'audio play failed', e); }
-}
-
-function stopAudio() {
-    if (!audioEl) return;
-    audioEl.pause();
-    applyAudioSession('auto');
-}
-
-/* ================================================================== */
 /* Wake Lock                                                          */
 /* ================================================================== */
 
@@ -406,72 +336,18 @@ function releaseWakeLock() {
 /* 生成生命周期                                                         */
 /* ================================================================== */
 
-async function onGenerationStarted(type, _params, dryRun) {
+function onGenerationStarted(type, _params, dryRun) {
     if (dryRun || !settings().enabled || state.generating) return;
-    Object.assign(state, {
-        generating: true, genType: type || '', hostedThisGen: false,
-        startedAt: Date.now(), wentHidden: document.hidden,
-    });
-    setStatus(state.serverOk && settings().hostOnServer ? '🟢 生成中（服务端托管）' : '🟡 生成中（无服务端托管）');
+    Object.assign(state, { generating: true, genType: type || '', hostedThisGen: false, startedAt: Date.now() });
+    setStatus(state.serverOk && settings().hostOnServer ? '🟢 生成中（服务端托管）' : '🟡 生成中（未托管，切后台会中断）');
     acquireWakeLock();
-    if (!(state.serverOk && settings().hostOnServer) && !(type === 'quiet' && settings().ignoreQuiet)) {
-        await startAudio();
-        clearTimeout(state.timer);
-        state.timer = setTimeout(() => finish('timeout'), Math.max(1, settings().maxMinutes) * 60_000);
-    }
 }
 
-async function finish(reason) {
+function finish(reason) {
     if (!state.generating) return;
     state.generating = false;
-    clearTimeout(state.timer);
-    const s = settings();
-    try {
-        // 托管的生成由服务器推送；这里只处理没走托管的情况
-        const notify = !state.hostedThisGen && s.barkEnabled && s.barkKey &&
-            !(state.genType === 'quiet' && s.ignoreQuiet) &&
-            (!s.barkOnlyHidden || document.hidden || state.wentHidden) &&
-            (reason !== 'stopped' || s.barkOnStop);
-        if (notify) {
-            const { title, body } = buildMessage(reason);
-            await sendBarkFromClient(title, body);
-        }
-    } catch (e) {
-        console.warn(LOG, 'Bark failed', e);
-    } finally {
-        stopAudio();
-        releaseWakeLock();
-        setStatus(`⚪ 空闲（上次：${reason}，${Math.round((Date.now() - state.startedAt) / 1000)}s）`);
-    }
-}
-
-function stripText(t) {
-    return String(t ?? '').replace(/<[^>]+>/g, '').replace(/[*_`~#>]/g, '').replace(/\s+/g, ' ').trim();
-}
-
-function buildMessage(reason) {
-    const c = ctx();
-    const last = c.chat?.[c.chat.length - 1];
-    const name = c.groupId ? (last?.name || '群聊') : (c.name2 || 'SillyTavern');
-    const preview = stripText(last?.mes).slice(0, Math.max(0, Number(settings().barkPreviewLen) || 0));
-    if (reason === 'timeout') return { title: `${name}：保活超时`, body: '超过设定时长仍未完成' };
-    if (reason === 'stopped') return { title: `${name}：生成已停止`, body: preview };
-    if (!last || last.is_user) return { title: `${name}：生成失败`, body: '没有收到回复' };
-    return { title: `${name} 回复了`, body: preview || '生成完成' };
-}
-
-/** 前端直发 Bark（no-cors，看不到结果，但请求会发出） */
-async function sendBarkFromClient(title, body) {
-    const b = barkConfig();
-    if (!b.key) throw new Error('未填写 Bark Key');
-    const server = (b.server || DEFAULTS.barkServer).replace(/\/+$/, '');
-    const q = new URLSearchParams();
-    if (b.group) q.set('group', b.group);
-    if (b.sound) q.set('sound', b.sound);
-    if (b.level && b.level !== 'active') q.set('level', b.level);
-    if (b.url) q.set('url', b.url);
-    const url = `${server}/${encodeURIComponent(b.key.trim())}/${encodeURIComponent(title)}/${encodeURIComponent(body || ' ')}?${q}`;
-    await originalFetch(url, { mode: 'no-cors', keepalive: true, cache: 'no-store' });
+    releaseWakeLock();
+    setStatus(`⚪ 空闲（上次：${reason}，${Math.round((Date.now() - state.startedAt) / 1000)}s）`);
 }
 
 /* ================================================================== */
@@ -487,9 +363,10 @@ function updateServerHint() {
     const el = document.getElementById('ka_server_hint');
     if (!el) return;
     el.textContent = state.serverOk
-        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成'
-        : '❌ 未检测到服务端插件（见 README 安装步骤）；目前只能用下方的音频后备方案';
+        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成（完成后服务器暂存结果 30 分钟，请在此期间切回页面查收）'
+        : '❌ 未检测到服务端插件（见 README 安装步骤）：切后台会中断生成，也无法推送 Bark';
 }
+
 
 function settingsHtml() {
     return `
@@ -503,7 +380,7 @@ function settingsHtml() {
       <small id="ka_status">⚪ 空闲</small>
       <label class="checkbox_label"><input type="checkbox" data-k="enabled"> 启用插件</label>
 
-      <h4>服务端托管（推荐）</h4>
+      <h4>服务端托管</h4>
       <small class="ka-hint" id="ka_server_hint"></small>
       <div class="ka-buttons"><div class="menu_button" id="ka_redetect">重新检测服务端插件</div></div>
       <label class="checkbox_label"><input type="checkbox" data-k="hostOnServer"> 由服务器托管生成，切后台不中断</label>
@@ -527,17 +404,6 @@ function settingsHtml() {
         </select>
       </label>
       <div class="ka-buttons"><div class="menu_button" id="ka_test_bark">测试 Bark</div></div>
-
-      <h4>后备：音频保活（仅在没有服务端插件时使用）</h4>
-      <label>模式
-        <select class="text_pole" data-k="audioMode">
-          <option value="off">关闭（推荐）</option>
-          <option value="ambient">ambient 混音（不打断其他声音，保活不可靠）</option>
-          <option value="playback">playback（较稳，但会暂停其他 App 的声音）</option>
-        </select>
-      </label>
-      <label class="checkbox_label"><input type="checkbox" data-k="barkOnStop"> 手动停止也推送（仅后备方案）</label>
-      <label>最长保活（分钟）<input class="text_pole" type="number" min="1" max="120" data-k="maxMinutes"></label>
     </div>
   </div>
 </div>`;
@@ -552,7 +418,6 @@ function bindSettings(root) {
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
-            if (k === 'audioMode') audioUnlocked = false;
         });
     });
 
@@ -562,19 +427,15 @@ function bindSettings(root) {
 
     root.querySelector('#ka_test_bark').addEventListener('click', async () => {
         try {
-            if (state.serverOk) {
-                const r = await originalFetch(`${PLUGIN}/bark-test`, {
-                    method: 'POST',
-                    headers: ctx().getRequestHeaders(),
-                    body: JSON.stringify({ bark: barkConfig() }),
-                });
-                const j = await r.json();
-                if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-                toastr.success('服务器已推送，请查看手机通知');
-            } else {
-                await sendBarkFromClient('SillyTavern 测试', '前端直发成功（服务端插件未安装）');
-                toastr.info('已从前端发出，请查看手机通知');
-            }
+            if (!state.serverOk) throw new Error('未检测到服务端插件：Bark 由服务器推送，请先安装服务端插件');
+            const r = await originalFetch(`${PLUGIN}/bark-test`, {
+                method: 'POST',
+                headers: ctx().getRequestHeaders(),
+                body: JSON.stringify({ bark: barkConfig() }),
+            });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+            toastr.success('服务器已推送，请查看手机通知');
         } catch (e) {
             toastr.error(String(e.message || e));
         }
@@ -589,7 +450,6 @@ function bindSettings(root) {
     settings();
 
     installFetchProxy();
-    installAudioUnlock();
 
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     const wrap = document.createElement('div');
@@ -603,17 +463,11 @@ function bindSettings(root) {
 
     document.addEventListener('visibilitychange', () => {
         reportVisibility();
-        if (document.hidden) {
-            if (state.generating) state.wentHidden = true;
-            return;
-        }
+        if (document.hidden) return;
         // 回到前台：主动踢掉可能已经半死的连接，立即续传
         for (const live of liveStreams) live.kick();
         maybeRedetect();
-        if (state.generating) {
-            acquireWakeLock();
-            if (audioEl?.paused && settings().audioMode !== 'off' && !state.hostedThisGen) startAudio();
-        }
+        if (state.generating) acquireWakeLock(); // 切后台时系统会自动释放屏幕常亮，回来重新申请
     });
     window.addEventListener('pagehide', reportVisibility);
     window.addEventListener('online', maybeRedetect);
