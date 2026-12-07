@@ -1,0 +1,8 @@
+{
+    "name": "st-keep-alive",
+    "version": "2.0.0",
+    "description": "SillyTavern: server-hosted generation for iOS background + Bark notification",
+    "type": "module",
+    "main": "server/index.mjs",
+    "license": "MIT"
+}

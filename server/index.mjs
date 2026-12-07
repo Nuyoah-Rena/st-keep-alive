@@ -1,0 +1,422 @@
+/**
+ * st-keep-alive — SillyTavern 服务端插件
+ *
+ * 前端把生成请求交给本插件；插件在服务器本机回连酒馆自己的生成接口，
+ * 结果按字节缓存在内存里。手机切后台 / 断网都不影响生成继续跑，
+ * 回到前台后前端按字节偏移续传。完成后由服务器直接推送 Bark。
+ *
+ * 路由前缀：/api/plugins/st-keep-alive
+ */
+import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+
+export const info = {
+    id: 'st-keep-alive',
+    name: 'iOS Keep-Alive (server-hosted generation) + Bark',
+    description: '服务端托管生成：手机切后台不中断，完成后推送 Bark',
+};
+
+const VERSION = '2.0.0';
+const LOG = '[st-keep-alive]';
+
+/** 只允许转发到这些生成接口（精确匹配） */
+const TARGETS = new Set([
+    '/api/backends/chat-completions/generate',
+    '/api/backends/text-completions/generate',
+    '/api/backends/kobold/generate',
+    '/api/novelai/generate',
+]);
+
+const DONE_TTL_MS = 30 * 60_000;     // 完成后缓存保留 30 分钟
+const MAX_RUN_MS = 30 * 60_000;      // 单个任务最长运行 30 分钟
+const MAX_RUNNING_PER_USER = 8;
+const PREVIEW_KEEP = 600;            // 用于 Bark 预览的正文最多保留字符数
+
+/** @type {Map<string, Task>} */
+const tasks = new Map();
+/** 每个用户最近一次上报的页面可见性 */
+const userHidden = new Map();
+let sweepTimer = null;
+
+/**
+ * @typedef {object} Task
+ * @property {string} id
+ * @property {string} user
+ * @property {'running'|'done'|'error'|'aborted'} status
+ * @property {number} httpStatus
+ * @property {string} contentType
+ * @property {Buffer[]} chunks
+ * @property {number} total
+ * @property {string} error
+ * @property {Set<Function>} listeners
+ * @property {Promise<void>} headersReady
+ * @property {Function} abort
+ * @property {number} createdAt
+ * @property {number} updatedAt
+ * @property {object} notify
+ * @property {string} preview
+ */
+
+const userOf = (req) => req.user?.profile?.handle ?? '_default';
+
+function getOwnTask(req, res) {
+    const task = tasks.get(String(req.params.id));
+    if (!task || task.user !== userOf(req)) {
+        res.status(404).json({ error: 'task not found' });
+        return null;
+    }
+    return task;
+}
+
+/* ------------------------------------------------------------------ */
+/* 正文预览提取（尽力而为，覆盖常见 API 格式）                          */
+/* ------------------------------------------------------------------ */
+
+function extractText(o) {
+    if (!o || typeof o !== 'object') return '';
+    const c0 = o.choices?.[0];
+    if (c0) {
+        if (typeof c0.delta?.content === 'string') return c0.delta.content;
+        if (typeof c0.message?.content === 'string') return c0.message.content;
+        if (typeof c0.text === 'string') return c0.text;
+    }
+    // Claude
+    if (o.type === 'content_block_delta' && o.delta?.type === 'text_delta') return o.delta.text || '';
+    if (Array.isArray(o.content)) return o.content.filter(p => p?.type === 'text').map(p => p.text).join('');
+    // Gemini
+    const parts = o.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) return parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+    // Cohere v2
+    if (typeof o.delta?.message?.content?.text === 'string') return o.delta.message.content.text;
+    // Kobold / NovelAI / textgen
+    if (typeof o.token === 'string') return o.token;
+    if (typeof o.token?.text === 'string') return o.token.text;
+    if (typeof o.results?.[0]?.text === 'string') return o.results[0].text;
+    if (typeof o.output === 'string') return o.output;
+    return '';
+}
+
+function makePreviewParser(task) {
+    const decoder = new TextDecoder();
+    let lineBuf = '';
+    let mode = null; // 'sse' | 'json'，按首块内容判断（酒馆转发时 Content-Type 不一定是 event-stream）
+    const add = (s) => {
+        if (s && task.preview.length < PREVIEW_KEEP) task.preview += s;
+    };
+    return {
+        feed(buf) {
+            if (mode === null) {
+                const head = buf.toString('utf8', 0, Math.min(buf.length, 64)).trimStart();
+                mode = /^(data:|event:|:|id:)/.test(head) ? 'sse' : 'json';
+            }
+            if (mode !== 'sse' || task.preview.length >= PREVIEW_KEEP) return;
+            lineBuf += decoder.decode(buf, { stream: true });
+            const lines = lineBuf.split(/\r?\n/);
+            lineBuf = lines.pop() ?? '';
+            for (const line of lines) {
+                if (!line.startsWith('data:')) continue;
+                const data = line.slice(5).trim();
+                if (!data || data === '[DONE]') continue;
+                try { add(extractText(JSON.parse(data))); } catch { /* ignore */ }
+            }
+        },
+        end() {
+            if (mode !== 'json') return;
+            try { add(extractText(JSON.parse(Buffer.concat(task.chunks).toString('utf8')))); } catch { /* ignore */ }
+        },
+    };
+}
+
+/* ------------------------------------------------------------------ */
+/* Bark                                                               */
+/* ------------------------------------------------------------------ */
+
+function cleanText(s) {
+    return String(s ?? '')
+        .replace(/<think(ing)?>[\s\S]*?<\/think(ing)?>/gi, '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/[*_`~#>]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/**
+ * @param {object} bark { server, key, group, sound, level, url }
+ */
+async function sendBark(bark, title, body) {
+    if (!bark?.key) throw new Error('Bark key is empty');
+    const server = String(bark.server || 'https://api.day.app').trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(server)) throw new Error('Bark server must start with http(s)://');
+    const payload = {
+        device_key: String(bark.key).trim(),
+        title: String(title || 'SillyTavern').slice(0, 120),
+        body: String(body || ' ').slice(0, 500),
+    };
+    if (bark.group) payload.group = String(bark.group);
+    if (bark.sound) payload.sound = String(bark.sound);
+    if (bark.level && bark.level !== 'active') payload.level = String(bark.level);
+    if (bark.url) payload.url = String(bark.url);
+    const r = await fetch(`${server}/push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) throw new Error(`Bark HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+}
+
+function maybeNotify(task, hadListener) {
+    const n = task.notify;
+    if (!n?.enabled || !n.bark?.key || task.status === 'aborted') return;
+    // 前端切后台时会主动上报；没上报成功时，以「此刻没有任何连接在接收」作为后台的判据
+    const hidden = userHidden.get(task.user)?.hidden === true || !hadListener;
+    if (n.onlyHidden && !hidden) return;
+
+    const name = n.charName || 'SillyTavern';
+    let title, body;
+    if (task.status === 'done') {
+        const len = Math.max(0, Number(n.previewLen) || 0);
+        title = `${name} 回复了`;
+        body = (len ? cleanText(task.preview).slice(0, len) : '') || '生成完成，点开查看';
+    } else {
+        title = `${name}：生成失败`;
+        body = task.error || `HTTP ${task.httpStatus}`;
+    }
+    sendBark(n.bark, title, body).catch(e => console.warn(LOG, 'Bark failed:', e.message));
+}
+
+/* ------------------------------------------------------------------ */
+/* 本机回连酒馆生成接口                                                 */
+/* ------------------------------------------------------------------ */
+
+function startUpstream(req, task, target, bodyStr) {
+    const sock = req.socket;
+    const tls = !!sock.encrypted;
+    let host = sock.localAddress || '127.0.0.1';
+    if (host.startsWith('::ffff:')) host = host.slice(7);
+    if (host === '0.0.0.0' || host === '::') host = '127.0.0.1';
+
+    const headers = {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(bodyStr),
+        'accept-encoding': 'identity',
+    };
+    for (const h of ['cookie', 'x-csrf-token', 'authorization', 'host', 'user-agent']) {
+        if (req.headers[h]) headers[h] = req.headers[h];
+    }
+
+    const mod = tls ? https : http;
+    const preview = makePreviewParser(task);
+    let resolveHeaders;
+    task.headersReady = new Promise(r => { resolveHeaders = r; });
+
+    const finish = (status, error = '') => {
+        if (task.status !== 'running') return;
+        task.status = status;
+        task.error = error;
+        task.updatedAt = Date.now();
+        resolveHeaders();
+        if (status === 'done') preview.end();
+        const hadListener = task.listeners.size > 0; // 必须在通知监听者之前记录，监听者收尾时会把自己移除
+        for (const fn of [...task.listeners]) fn();
+        maybeNotify(task, hadListener);
+    };
+
+    const pushData = (buf) => {
+        task.chunks.push(buf);
+        task.total += buf.length;
+        task.updatedAt = Date.now();
+        preview.feed(buf);
+        for (const fn of [...task.listeners]) fn();
+    };
+
+    const upReq = mod.request({
+        host,
+        port: sock.localPort,
+        method: 'POST',
+        path: target,
+        headers,
+        rejectUnauthorized: false, // 本机回连，自签证书也放行
+    }, (upRes) => {
+        task.httpStatus = upRes.statusCode || 502;
+        task.contentType = String(upRes.headers['content-type'] || 'application/octet-stream');
+        resolveHeaders();
+        upRes.on('data', pushData);
+        upRes.on('end', () => {
+            const ok = task.httpStatus >= 200 && task.httpStatus < 300;
+            let err = '';
+            if (!ok) {
+                try {
+                    const j = JSON.parse(Buffer.concat(task.chunks).toString('utf8'));
+                    err = j?.error?.message || j?.message || (typeof j?.error === 'string' ? j.error : '');
+                } catch { /* ignore */ }
+                err = `HTTP ${task.httpStatus}${err ? `：${err}` : ''}`;
+            }
+            finish(ok ? 'done' : 'error', err);
+        });
+        upRes.on('error', (e) => finish(task.status === 'running' && task.aborted ? 'aborted' : 'error', e.message));
+        upRes.on('aborted', () => finish(task.aborted ? 'aborted' : 'error', 'upstream aborted'));
+    });
+
+    upReq.on('error', (e) => {
+        if (task.aborted) return finish('aborted');
+        // 还没拿到响应头就失败：伪造一个 502 JSON，让前端走正常报错流程
+        if (task.total === 0) {
+            task.httpStatus = 502;
+            task.contentType = 'application/json';
+            pushData(Buffer.from(JSON.stringify({ error: { message: `st-keep-alive loopback failed: ${e.message}` } })));
+        }
+        finish('error', `loopback: ${e.message}`);
+    });
+
+    task.abort = () => {
+        task.aborted = true;
+        upReq.destroy();
+        finish('aborted');
+    };
+
+    upReq.end(bodyStr);
+}
+
+/* ------------------------------------------------------------------ */
+/* 路由                                                               */
+/* ------------------------------------------------------------------ */
+
+export async function init(router) {
+    sweepTimer = setInterval(() => {
+        const now = Date.now();
+        for (const [id, t] of tasks) {
+            if (t.status === 'running' && now - t.createdAt > MAX_RUN_MS) t.abort?.();
+            if (t.status !== 'running' && now - t.updatedAt > DONE_TTL_MS) tasks.delete(id);
+        }
+    }, 60_000);
+    sweepTimer.unref?.();
+
+    router.get('/ping', (_req, res) => res.json({ ok: true, version: VERSION }));
+
+    router.post('/submit', (req, res) => {
+        const { target, body, notify } = req.body || {};
+        if (!TARGETS.has(target)) return res.status(400).json({ error: 'target not allowed' });
+        if (typeof body !== 'string' || !body) return res.status(400).json({ error: 'body must be a JSON string' });
+
+        const user = userOf(req);
+        let running = 0;
+        for (const t of tasks.values()) if (t.user === user && t.status === 'running') running++;
+        if (running >= MAX_RUNNING_PER_USER) return res.status(429).json({ error: 'too many running tasks' });
+
+        /** @type {Task} */
+        const task = {
+            id: crypto.randomUUID(),
+            user,
+            status: 'running',
+            httpStatus: 0,
+            contentType: '',
+            chunks: [],
+            total: 0,
+            error: '',
+            listeners: new Set(),
+            headersReady: Promise.resolve(),
+            abort: () => {},
+            aborted: false,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            notify: notify && typeof notify === 'object' ? notify : null,
+            preview: '',
+        };
+        tasks.set(task.id, task);
+        startUpstream(req, task, target, body);
+        res.json({ taskId: task.id });
+    });
+
+    /** 从 offset 开始输出原始字节；任务结束且发完后关闭 */
+    router.get('/stream/:id', async (req, res) => {
+        const task = getOwnTask(req, res);
+        if (!task) return;
+        // 非流式请求要等上游整段生成完才有响应头；最多等 25 秒，避免被反代（1Panel 默认 60 秒）掐断
+        const ready = await Promise.race([task.headersReady.then(() => true), new Promise(r => setTimeout(r, 25_000, false))]);
+        if (!ready) return res.status(202).json({ pending: true });
+        if (req.socket.destroyed) return;
+
+        let offset = Math.max(0, Math.min(task.total, parseInt(String(req.query.offset ?? '0'), 10) || 0));
+        res.status(200);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-store, no-transform');
+        res.setHeader('X-Accel-Buffering', 'no'); // 告诉 nginx / OpenResty（1Panel）不要缓冲
+        res.setHeader('X-KA-Status', String(task.httpStatus || 502));
+        res.setHeader('X-KA-Content-Type', task.contentType || 'application/octet-stream');
+        res.flushHeaders();
+
+        // 定位到 offset 所在的 chunk
+        let ci = 0, pos = 0;
+        while (ci < task.chunks.length && pos + task.chunks[ci].length <= offset) pos += task.chunks[ci++].length;
+
+        let closed = false;
+        const pump = () => {
+            if (closed) return;
+            while (ci < task.chunks.length) {
+                const c = task.chunks[ci];
+                res.write(offset > pos ? c.subarray(offset - pos) : c);
+                pos += c.length;
+                offset = pos;
+                ci++;
+            }
+            if (task.status !== 'running') {
+                cleanup();
+                res.end();
+            }
+        };
+        const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            task.listeners.delete(pump);
+        };
+        // 客户端断开（切后台）只移除监听，绝不中止生成
+        req.on('close', cleanup);
+        task.listeners.add(pump);
+        pump();
+    });
+
+    router.get('/meta/:id', (req, res) => {
+        const task = getOwnTask(req, res);
+        if (!task) return;
+        res.json({ status: task.status, httpStatus: task.httpStatus, total: task.total, error: task.error });
+    });
+
+    router.post('/abort/:id', (req, res) => {
+        const task = getOwnTask(req, res);
+        if (!task) return;
+        if (task.status === 'running') task.abort();
+        res.json({ ok: true });
+    });
+
+    /** 前端确认已完整收到，提前释放内存 */
+    router.post('/ack/:id', (req, res) => {
+        const task = tasks.get(String(req.params.id));
+        if (task && task.user === userOf(req) && task.status !== 'running') tasks.delete(task.id);
+        res.json({ ok: true });
+    });
+
+    /** 前端在 visibilitychange 时上报，用于「仅后台时推送」 */
+    router.post('/visibility', (req, res) => {
+        userHidden.set(userOf(req), { hidden: !!req.body?.hidden, at: Date.now() });
+        res.json({ ok: true });
+    });
+
+    router.post('/bark-test', async (req, res) => {
+        try {
+            await sendBark(req.body?.bark, 'SillyTavern 测试', '服务器推送正常 ✅ 现在可以放心切后台了');
+            res.json({ ok: true });
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
+    });
+
+    console.log(LOG, `loaded v${VERSION}`);
+}
+
+export async function exit() {
+    clearInterval(sweepTimer);
+    for (const t of tasks.values()) if (t.status === 'running') t.abort();
+    tasks.clear();
+}

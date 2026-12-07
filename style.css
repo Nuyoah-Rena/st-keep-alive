@@ -1,0 +1,5 @@
+.ka-settings label { display: block; margin: 4px 0; }
+.ka-settings h4 { margin: 10px 0 4px; }
+.ka-settings .ka-hint { display: block; opacity: .7; margin: 2px 0 6px; }
+.ka-settings .ka-buttons { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+#ka_status { display: block; margin-bottom: 6px; }
