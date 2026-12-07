@@ -17,7 +17,7 @@ export const info = {
     description: '服务端托管生成：手机切后台不中断，完成后推送 Bark',
 };
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const LOG = '[st-keep-alive]';
 
 /** 只允许转发到这些生成接口（精确匹配） */
@@ -180,13 +180,21 @@ function maybeNotify(task, hadListener) {
     if (n.onlyHidden && !hidden) return;
 
     const name = n.charName || 'SillyTavern';
+    // 隐私模式：正文换成用户自定义文字；系统信息（失败原因）照常显示，但标题不带角色名
+    const privacy = n.privacy && typeof n.privacy === 'object' ? n.privacy : null;
+    const fill = (t) => String(t ?? '').replace(/\{\{char\}\}/gi, name).trim();
     let title, body;
     if (task.status === 'done') {
-        const len = Math.max(0, Number(n.previewLen) || 0);
-        title = `${name} 回复了`;
-        body = (len ? cleanText(task.preview).slice(0, len) : '') || '生成完成，点开查看';
+        if (privacy) {
+            title = fill(privacy.title) || '新消息';
+            body = fill(privacy.body) || ' ';
+        } else {
+            const len = Math.max(0, Number(n.previewLen) || 0);
+            title = `${name} 回复了`;
+            body = (len ? cleanText(task.preview).slice(0, len) : '') || '生成完成，点开查看';
+        }
     } else {
-        title = `${name}：生成失败`;
+        title = `${privacy ? 'SillyTavern' : name}：生成失败`;
         body = task.error || `HTTP ${task.httpStatus}`;
     }
     sendBark(n.bark, title, body).catch(e => console.warn(LOG, 'Bark failed:', e.message));

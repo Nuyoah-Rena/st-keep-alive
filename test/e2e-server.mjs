@@ -61,6 +61,18 @@ const hasBark = async tag => (await barkLog()).some(l=>l.includes(`"title":"${ta
   const j = JSON.parse(await r.text()); const s=seq(j.choices[0].message.content);
   check('长非流式：202 等待后拿到完整结果', n202>=1 && s.n===40, `收到 ${n202} 次 202，耗时 ${((Date.now()-t0)/1000).toFixed(1)}s`);
 }
+// 9. 隐私模式：完成通知用自定义文字，不含正文；失败通知照常显示原因、标题不带角色名
+{ await vis('phone9',true);
+  const sub = async (gen, tag, privacy) => (await (await fetch(P+'/submit',{method:'POST',headers:H,body:JSON.stringify({target:'/api/backends/chat-completions/generate',body:JSON.stringify(gen),notify:{...notify(tag),privacy},clientId:'phone9'})})).json()).taskId;
+  await sub({...base,stream:true},'秘密角色',{title:'备忘录',body:'{{char}} 提醒你喝水'});
+  await sleep(6800);
+  const line = (await barkLog()).find(l=>l.includes('"title":"备忘录"')) || '';
+  check('隐私模式：完成通知显示自定义文字、不含正文', line.includes('秘密角色 提醒你喝水') && !line.includes('第0句'), line.replace(/^BARK POST \/push /,''));
+  await sub({...base,custom_url:'http://127.0.0.1:9999/v1',stream:false},'秘密角色2',{title:'x',body:'y'});
+  await sleep(800);
+  const fl = (await barkLog()).find(l=>l.includes('生成失败') && l.includes('9999')&& l.includes('"title":"SillyTavern')) || '';
+  check('隐私模式：失败通知照常显示原因、标题不带角色名', !!fl && !fl.includes('秘密角色2'), fl.replace(/^BARK POST \/push /,'').slice(0,90));
+}
 // 8. 安全
 { const st = (await fetch(P+'/submit',{method:'POST',headers:H,body:JSON.stringify({target:'/api/backends/../users/x',body:'{}'})})).status;
   const st2 = (await fetch(`${P}/stream/00000000-0000-0000-0000-000000000000`,{headers:H})).status;
