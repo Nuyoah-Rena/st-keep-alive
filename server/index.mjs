@@ -17,7 +17,7 @@ export const info = {
     description: '服务端托管生成：手机切后台不中断，完成后推送 Bark',
 };
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const LOG = '[st-keep-alive]';
 
 /** 只允许转发到这些生成接口（精确匹配） */
@@ -158,6 +158,92 @@ function makePreviewParser(task) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 通知头像：Bark 的 icon 必须是 iPhone 能直接拉取的公网链接              */
+/* ------------------------------------------------------------------ */
+
+const ICON_ROUTE = /^\/api\/plugins\/st-keep-alive\/icon\/([a-f0-9]{32})\.jpg$/;
+const ICON_TTL_MS = 24 * 3600_000;
+const ICON_MAX_BYTES = 256 * 1024;
+const ICON_MAX_COUNT = 300;
+/** token → { buf, at }；token 随机生成，与图片内容无关，无法枚举 */
+const icons = new Map();
+/** 图片 sha256 → token：同一张头像复用同一个链接 */
+const iconTokenByHash = new Map();
+let iconRouteInstalled = false;
+
+/** 保存前端裁好的 JPEG（data URL），返回 token；格式不对返回 '' */
+function storeIcon(dataUrl) {
+    const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+    if (!m) return '';
+    const buf = Buffer.from(m[1], 'base64');
+    if (buf.length < 4 || buf.length > ICON_MAX_BYTES || buf[0] !== 0xFF || buf[1] !== 0xD8 || buf[2] !== 0xFF) return '';
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    const known = iconTokenByHash.get(hash);
+    if (known && icons.has(known)) {
+        icons.get(known).at = Date.now();
+        return known;
+    }
+    const token = crypto.randomBytes(16).toString('hex');
+    icons.set(token, { buf, at: Date.now(), hash });
+    iconTokenByHash.set(hash, token);
+    while (icons.size > ICON_MAX_COUNT) { // 淘汰最久没用的
+        let oldest = null;
+        for (const [t, v] of icons) if (!oldest || v.at < icons.get(oldest).at) oldest = t;
+        iconTokenByHash.delete(icons.get(oldest).hash);
+        icons.delete(oldest);
+    }
+    return token;
+}
+
+/**
+ * 前端传来的 icon → Bark 用的链接：
+ *   { url }          用户自定义的直链，原样使用
+ *   { data, base }   当前角色头像（JPEG data URL）+ 酒馆的访问地址，存起来生成公开链接
+ */
+function resolveIcon(icon) {
+    if (!icon || typeof icon !== 'object') return '';
+    if (typeof icon.url === 'string' && /^https?:\/\/\S+$/i.test(icon.url.trim())) return icon.url.trim().slice(0, 1000);
+    const base = String(icon.base || '').replace(/\/+$/, '');
+    if (!/^https?:\/\/[^/\s]+$/i.test(base)) return '';
+    const token = storeIcon(icon.data);
+    return token ? `${base}/api/plugins/st-keep-alive/icon/${token}.jpg` : '';
+}
+
+function serveIcon(req, res, next) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const m = ICON_ROUTE.exec(req.path);
+    if (!m) return next();
+    const icon = icons.get(m[1]);
+    if (!icon || Date.now() - icon.at > ICON_TTL_MS) {
+        res.statusCode = 404;
+        return res.end();
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Content-Length', icon.buf.length);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.end(req.method === 'HEAD' ? undefined : icon.buf);
+}
+
+/**
+ * iPhone 的通知扩展拉头像时不带 Cookie / BasicAuth，而服务端插件的路由挂在酒馆的鉴权中间件之后。
+ * 所以把头像路由插到 Express 中间件栈最前面（紧跟 Express 自带的 query / expressInit 之后），
+ * 只放行「GET /api/plugins/st-keep-alive/icon/<32 位随机 token>.jpg」，其余请求照常走鉴权。
+ * 插件只拿得到自己的 router，拿不到 app，所以在第一次收到（已登录的）请求时通过 req.app 安装。
+ */
+function installPublicIconRoute(app) {
+    if (iconRouteInstalled || !app) return;
+    const stack = app._router?.stack ?? app.router?.stack; // Express 4 / 5
+    if (!Array.isArray(stack)) return;
+    app.use(serveIcon);
+    const layer = stack.pop();
+    const after = Math.max(stack.findIndex(l => l.name === 'expressInit'), stack.findIndex(l => l.name === 'query'));
+    stack.splice(after + 1, 0, layer);
+    iconRouteInstalled = true;
+    console.log(LOG, 'public avatar route installed (bypasses auth for /icon/<token>.jpg only)');
+}
+
+/* ------------------------------------------------------------------ */
 /* Bark                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -186,6 +272,7 @@ async function sendBark(bark, title, body) {
     if (bark.sound) payload.sound = String(bark.sound);
     if (bark.level && bark.level !== 'active') payload.level = String(bark.level);
     if (bark.url) payload.url = String(bark.url);
+    if (bark.icon) payload.icon = String(bark.icon);
     const r = await fetch(`${server}/push`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -323,6 +410,12 @@ function startUpstream(req, task, target, bodyStr) {
 /* ------------------------------------------------------------------ */
 
 export async function init(router) {
+    // 任何一个（已通过鉴权的）插件请求进来时，顺手把免鉴权的头像路由装到最前面
+    router.use((req, _res, next) => {
+        installPublicIconRoute(req.app);
+        next();
+    });
+
     sweepTimer = setInterval(() => {
         const now = Date.now();
         for (const [id, t] of tasks) {
@@ -330,6 +423,7 @@ export async function init(router) {
             if (t.status !== 'running' && now - t.updatedAt > DONE_TTL_MS) tasks.delete(id);
         }
         for (const [k, v] of clientHidden) if (now - v.at > CLIENT_STATE_TTL_MS) clientHidden.delete(k);
+        for (const [t, v] of icons) if (now - v.at > ICON_TTL_MS) { icons.delete(t); iconTokenByHash.delete(v.hash); }
     }, 60_000);
     sweepTimer.unref?.();
 
@@ -364,7 +458,7 @@ export async function init(router) {
             aborted: false,
             createdAt: Date.now(),
             updatedAt: Date.now(),
-            notify: notify && typeof notify === 'object' ? notify : null,
+            notify: notify && typeof notify === 'object' ? { ...notify, bark: { ...notify.bark, icon: resolveIcon(notify.privacy ? { url: notify.icon?.url } : notify.icon) } } : null,
             preview: '',
             anchor: cleanAnchor(anchor),
             stream: (() => { try { return JSON.parse(body)?.stream === true; } catch { return false; } })(),
@@ -482,8 +576,9 @@ export async function init(router) {
 
     router.post('/bark-test', async (req, res) => {
         try {
-            await sendBark(req.body?.bark, 'SillyTavern 测试', '服务器推送正常 ✅ 现在可以放心切后台了');
-            res.json({ ok: true });
+            const icon = resolveIcon(req.body?.icon);
+            await sendBark({ ...req.body?.bark, icon }, 'SillyTavern 测试', '服务器推送正常 ✅ 现在可以放心切后台了');
+            res.json({ ok: true, icon });
         } catch (e) {
             res.status(400).json({ error: e.message });
         }
