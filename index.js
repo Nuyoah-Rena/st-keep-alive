@@ -1,40 +1,48 @@
 /**
- * iOS Keep-Alive + Bark  —  SillyTavern UI extension
+ * st-keep-alive — SillyTavern 前端扩展
  *
- * 1. 生成期间在 iOS Safari / PWA 中播放一段「近乎静音」的音频，让 WebKit 认为
- *    页面在播放媒体，从而切到后台 / 锁屏后不被冻结，流式生成不中断。
- * 2. 生成结束后通过 Bark 推送通知（可选：仅在页面处于后台时推送）。
+ * 主方案（需要同仓库的服务端插件 server/index.mjs）：
+ *   拦截酒馆发往生成接口的请求 → 交给服务端插件托管 → 手机切后台 / 断网时生成照常在服务器上跑完
+ *   → 回到前台后按字节偏移续传，酒馆原生逻辑（正则、世界书、自动保存）照常工作
+ *   → 完成后由服务器推送 Bark。全程不碰音频，不影响看视频听歌。
  *
- * 关于「不影响看视频 / 听音频」：
- *   - 音频只在生成期间播放，生成一结束立即释放音频会话。
- *   - 支持 Audio Session API（iOS 17+ Safari）的设备上，可选 "ambient(混音)" 模式，
- *     不会打断其他 App 的声音；但 iOS 对 ambient 的后台保活力度更弱，需要自行实测。
- *   - "playback(强保活)" 模式最稳，但会像任何音乐播放器一样暂停其他 App 的音视频。
+ * 后备方案（服务端插件不可用时）：
+ *   可选的「近乎静音音频」保活 + 前端发 Bark。音频会和其他 App 的声音互相打断，默认关闭。
  */
 
 const MODULE = 'ios_keep_alive_bark';
 const LOG = '[KeepAlive]';
+const PLUGIN = '/api/plugins/st-keep-alive';
+const TARGETS = new Set([
+    '/api/backends/chat-completions/generate',
+    '/api/backends/text-completions/generate',
+    '/api/backends/kobold/generate',
+    '/api/novelai/generate',
+]);
 
 const DEFAULTS = Object.freeze({
     enabled: true,
-    onlyOnIOS: false,
-    audioMode: 'ambient',      // 'ambient' | 'playback' | 'off'
+    hostOnServer: true,        // 服务端托管（主方案）
+    ignoreQuiet: true,         // 静默生成（摘要等）不推送
     wakeLock: true,            // 前台时阻止自动锁屏
-    maxMinutes: 15,            // 保活兜底时长
-    ignoreQuiet: true,         // 忽略后台 quiet 生成（摘要、表情等）
+    audioMode: 'off',          // 后备：'off' | 'ambient' | 'playback'
+    maxMinutes: 15,            // 后备音频的兜底时长
     barkEnabled: false,
     barkServer: 'https://api.day.app',
     barkKey: '',
-    barkOnlyHidden: true,      // 仅在页面不可见时推送
+    barkOnlyHidden: true,
     barkPreviewLen: 80,
     barkGroup: 'SillyTavern',
     barkSound: '',
-    barkLevel: 'active',       // active | timeSensitive | passive
-    barkOpenUrl: true,         // 点击通知回到酒馆
-    barkOnStop: false,         // 手动停止也推送
+    barkLevel: 'active',
+    barkOpenUrl: true,
+    barkOnStop: false,
 });
 
 const ctx = () => SillyTavern.getContext();
+const originalFetch = window.fetch.bind(window);
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const abortError = () => new DOMException('The user aborted a request.', 'AbortError');
 
 function settings() {
     const store = ctx().extensionSettings;
@@ -42,21 +50,256 @@ function settings() {
     return store[MODULE];
 }
 
-const isIOS = () =>
-    /iP(hone|od|ad)/.test(navigator.userAgent) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function barkConfig() {
+    const s = settings();
+    return {
+        server: s.barkServer,
+        key: s.barkKey,
+        group: s.barkGroup,
+        sound: s.barkSound,
+        level: s.barkLevel,
+        url: s.barkOpenUrl ? location.href.split('#')[0] : '',
+    };
+}
 
-/* ------------------------------------------------------------------ */
-/* 近乎静音的音频                                                      */
-/* ------------------------------------------------------------------ */
+const state = {
+    serverOk: false,
+    generating: false,
+    genType: '',
+    hostedThisGen: false,
+    startedAt: 0,
+    wentHidden: false,
+    timer: null,
+};
+
+/** 正在续传的托管流，回到前台时要逐个踢一下 */
+const liveStreams = new Set();
+
+/* ================================================================== */
+/* 主方案：服务端托管 + 断线续传                                        */
+/* ================================================================== */
+
+function waitVisible() {
+    if (!document.hidden) return Promise.resolve();
+    return new Promise(resolve => {
+        const on = () => {
+            if (!document.hidden) {
+                document.removeEventListener('visibilitychange', on);
+                resolve();
+            }
+        };
+        document.addEventListener('visibilitychange', on);
+    });
+}
+
+async function hostedFetch(target, init) {
+    const signal = init.signal;
+    if (signal?.aborted) throw abortError();
+    const s = settings();
+
+    const notify = {
+        // 每次生成只为第一个请求推送，避免生成途中夹带的其他请求重复通知
+        enabled: s.barkEnabled && !!s.barkKey && state.generating && !state.hostedThisGen &&
+            !(state.genType === 'quiet' && s.ignoreQuiet),
+        onlyHidden: s.barkOnlyHidden,
+        previewLen: s.barkPreviewLen,
+        charName: ctx().groupId ? (ctx().groups?.find(g => g.id === ctx().groupId)?.name || '群聊') : (ctx().name2 || ''),
+        bark: barkConfig(),
+    };
+
+    let submit;
+    try {
+        submit = await originalFetch(`${PLUGIN}/submit`, {
+            method: 'POST',
+            headers: ctx().getRequestHeaders(),
+            body: JSON.stringify({ target, body: init.body, notify }),
+            signal,
+        });
+    } catch (e) {
+        if (signal?.aborted) throw abortError();
+        console.warn(LOG, 'submit failed, falling back to direct request', e);
+        return null;
+    }
+    if (!submit.ok) {
+        if (submit.status === 404) state.serverOk = false;
+        console.warn(LOG, `submit HTTP ${submit.status}, falling back to direct request`);
+        return null;
+    }
+
+    const { taskId } = await submit.json();
+    if (state.generating) state.hostedThisGen = true;
+    console.debug(LOG, 'hosted task', taskId);
+
+    const live = { offset: 0, conn: null, userAborted: false, kick: () => live.conn?.abort() };
+    liveStreams.add(live);
+
+    const onAbort = () => {
+        live.userAborted = true;
+        live.conn?.abort();
+        originalFetch(`${PLUGIN}/abort/${taskId}`, { method: 'POST', headers: ctx().getRequestHeaders() }).catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const done = () => {
+        liveStreams.delete(live);
+        signal?.removeEventListener('abort', onAbort);
+    };
+
+    /** 打开 /stream，失败就退避重试；切到后台时先等回到前台 */
+    const connect = async () => {
+        for (let attempt = 0; ; attempt++) {
+            if (live.userAborted) throw abortError();
+            await waitVisible();
+            live.conn = new AbortController();
+            try {
+                const r = await originalFetch(`${PLUGIN}/stream/${taskId}?offset=${live.offset}`, {
+                    headers: ctx().getRequestHeaders(),
+                    cache: 'no-store',
+                    signal: live.conn.signal,
+                });
+                if (r.status === 404) throw Object.assign(new Error('后台任务已过期或不存在'), { fatal: true });
+                if (r.status === 202) { attempt = -1; continue; } // 上游还没出响应头，接着等
+                if (!r.ok) throw new Error(`stream HTTP ${r.status}`);
+                return r;
+            } catch (e) {
+                if (live.userAborted) throw abortError();
+                if (e.fatal || attempt >= 30) throw e;
+                await sleep(Math.min(500 * 2 ** attempt, 5000));
+            }
+        }
+    };
+
+    let first;
+    try {
+        first = await connect();
+    } catch (e) {
+        done();
+        throw e;
+    }
+    const status = Number(first.headers.get('X-KA-Status')) || 502;
+    const contentType = first.headers.get('X-KA-Content-Type') || 'application/octet-stream';
+
+    let reader = first.body.getReader();
+    let idleTimer = null;
+    const armIdle = () => {
+        clearTimeout(idleTimer);
+        // 40 秒没有新数据：问一下服务器，若服务器那边已经有更多数据，说明连接已经半死，重连
+        idleTimer = setTimeout(async () => {
+            try {
+                const m = await (await originalFetch(`${PLUGIN}/meta/${taskId}`, { headers: ctx().getRequestHeaders() })).json();
+                if (m.total > live.offset || m.status !== 'running') live.kick();
+                else armIdle();
+            } catch { armIdle(); }
+        }, 40_000);
+    };
+
+    const body = new ReadableStream({
+        async pull(controller) {
+            for (;;) {
+                try {
+                    armIdle();
+                    const { done: eof, value } = await reader.read();
+                    if (!eof) {
+                        live.offset += value.byteLength;
+                        controller.enqueue(value);
+                        return;
+                    }
+                    // 这一段连接结束了：是真的完成，还是被代理 / 系统掐断？
+                    const m = await (await originalFetch(`${PLUGIN}/meta/${taskId}`, { headers: ctx().getRequestHeaders() })).json();
+                    if (m.status !== 'running' && live.offset >= m.total) {
+                        if (m.status === 'aborted') throw abortError();
+                        clearTimeout(idleTimer);
+                        done();
+                        controller.close();
+                        originalFetch(`${PLUGIN}/ack/${taskId}`, { method: 'POST', headers: ctx().getRequestHeaders() }).catch(() => {});
+                        return;
+                    }
+                } catch (e) {
+                    if (live.userAborted || e?.name === 'AbortError' && !live.conn?.signal.aborted) {
+                        clearTimeout(idleTimer);
+                        done();
+                        controller.error(abortError());
+                        return;
+                    }
+                    if (e?.fatal) {
+                        clearTimeout(idleTimer);
+                        done();
+                        controller.error(e);
+                        return;
+                    }
+                    console.debug(LOG, 'stream interrupted, resuming at', live.offset, e?.message);
+                }
+                // 重连续传
+                try {
+                    reader = (await connect()).body.getReader();
+                } catch (e) {
+                    clearTimeout(idleTimer);
+                    done();
+                    controller.error(e);
+                    return;
+                }
+            }
+        },
+        cancel() {
+            clearTimeout(idleTimer);
+            live.conn?.abort();
+            done();
+        },
+    });
+
+    return new Response(body, { status, headers: { 'Content-Type': contentType } });
+}
+
+function installFetchProxy() {
+    window.fetch = async function (input, init) {
+        {
+            const s = settings();
+            if (!(s.enabled && s.hostOnServer && state.serverOk) || !init || typeof init.body !== 'string') {
+                return originalFetch(input, init);
+            }
+            const method = String(init.method || 'GET').toUpperCase();
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+            if (method !== 'POST' || !rawUrl) return originalFetch(input, init);
+            const url = new URL(rawUrl, location.href);
+            if (url.origin !== location.origin || !TARGETS.has(url.pathname)) return originalFetch(input, init);
+
+            const hosted = await hostedFetch(url.pathname, init);
+            return hosted ?? originalFetch(input, init);
+        }
+    };
+}
+
+async function detectServer() {
+    try {
+        const r = await originalFetch(`${PLUGIN}/ping`, { headers: ctx().getRequestHeaders(), cache: 'no-store' });
+        state.serverOk = r.ok && (await r.json())?.ok === true;
+    } catch {
+        state.serverOk = false;
+    }
+    updateServerHint();
+    return state.serverOk;
+}
+
+function reportVisibility() {
+    if (!state.serverOk) return;
+    // keepalive：切后台的瞬间页面即将被冻结，确保请求能发出去
+    originalFetch(`${PLUGIN}/visibility`, {
+        method: 'POST',
+        headers: ctx().getRequestHeaders(),
+        body: JSON.stringify({ hidden: document.hidden }),
+        keepalive: true,
+    }).catch(() => {});
+}
+
+/* ================================================================== */
+/* 后备方案：近乎静音的音频（仅在服务端插件不可用时有意义）               */
+/* ================================================================== */
 
 let audioEl = null;
 let audioUnlocked = false;
-let weStoppedAudio = false;
 
-/** 生成 2 秒 8kHz 16bit 单声道 WAV，样本为 ±1 的抖动（-90dBFS，人耳听不见，但不是纯 0） */
 function makeQuietWavUrl() {
-    const rate = 8000, seconds = 2, n = rate * seconds;
+    const rate = 8000, n = rate * 2;
     const buf = new ArrayBuffer(44 + n * 2);
     const v = new DataView(buf);
     const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -73,39 +316,21 @@ function getAudio() {
     audioEl = document.createElement('audio');
     audioEl.src = makeQuietWavUrl();
     audioEl.loop = true;
-    audioEl.preload = 'auto';
     audioEl.setAttribute('playsinline', '');
-    audioEl.setAttribute('x-webkit-airplay', 'deny');
     audioEl.style.display = 'none';
-    audioEl.addEventListener('pause', () => {
-        // 被其他 App（例如开始看视频）打断
-        if (!weStoppedAudio && state.generating) {
-            console.warn(LOG, 'audio interrupted by system / other app');
-            setStatus('⚠️ 保活音频被其他 App 打断（playback 模式下这是正常的）');
-        }
-    });
     document.body.appendChild(audioEl);
     return audioEl;
 }
 
 function applyAudioSession(mode) {
-    // https://w3c.github.io/audio-session/  — Safari 16.4+/iOS 17+
-    if (!('audioSession' in navigator)) return false;
-    try {
-        navigator.audioSession.type = mode === 'playback' ? 'playback' : 'ambient';
-        return true;
-    } catch (e) {
-        console.warn(LOG, 'audioSession set failed', e);
-        return false;
-    }
+    if (!('audioSession' in navigator)) return;
+    try { navigator.audioSession.type = mode; } catch { /* ignore */ }
 }
 
-/** iOS 要求首次 play() 发生在用户手势里：第一次点屏幕时预热一下 */
-function installUnlock() {
+function installAudioUnlock() {
     const unlock = async () => {
-        if (audioUnlocked) return;
         const s = settings();
-        if (!s.enabled || s.audioMode === 'off') return;
+        if (audioUnlocked || !s.enabled || s.audioMode === 'off') return;
         try {
             applyAudioSession(s.audioMode);
             const a = getAudio();
@@ -113,121 +338,59 @@ function installUnlock() {
             await a.play();
             a.pause();
             a.muted = false;
-            a.currentTime = 0;
             audioUnlocked = true;
-            console.debug(LOG, 'audio unlocked');
-            ['touchend', 'click', 'keydown'].forEach(t => document.removeEventListener(t, unlock, true));
-        } catch (e) {
-            console.debug(LOG, 'unlock attempt failed, will retry', e);
-        }
+        } catch { /* retry next gesture */ }
     };
     ['touchend', 'click', 'keydown'].forEach(t => document.addEventListener(t, unlock, true));
 }
 
 async function startAudio() {
-    const s = settings();
-    if (s.audioMode === 'off') return;
-    applyAudioSession(s.audioMode);
-    const a = getAudio();
-    weStoppedAudio = false;
-    try {
-        a.volume = 1; // 样本本身已经是 -90dBFS
-        await a.play();
-        if ('mediaSession' in navigator && s.audioMode === 'playback') {
-            navigator.mediaSession.metadata = new MediaMetadata({
-                title: `${ctx().name2 || 'SillyTavern'} 正在回复…`,
-                artist: 'SillyTavern Keep-Alive',
-            });
-        }
-    } catch (e) {
-        console.warn(LOG, 'audio play failed (先在页面上点一下以解锁音频)', e);
-        setStatus('⚠️ 音频未解锁：先在酒馆页面任意处点一下再发送');
-    }
+    const mode = settings().audioMode;
+    if (mode === 'off') return;
+    applyAudioSession(mode);
+    try { await getAudio().play(); } catch (e) { console.warn(LOG, 'audio play failed', e); }
 }
 
 function stopAudio() {
     if (!audioEl) return;
-    weStoppedAudio = true;
     audioEl.pause();
-    audioEl.currentTime = 0;
-    if ('mediaSession' in navigator) {
-        navigator.mediaSession.metadata = null;
-        navigator.mediaSession.playbackState = 'none';
-    }
-    // 交还音频会话，让其他 App 的声音恢复
-    if ('audioSession' in navigator) {
-        try { navigator.audioSession.type = 'auto'; } catch { /* ignore */ }
-    }
+    applyAudioSession('auto');
 }
 
-/* ------------------------------------------------------------------ */
-/* Screen Wake Lock（只在前台有效：防止生成途中自动锁屏）              */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
+/* Wake Lock                                                          */
+/* ================================================================== */
 
 let wakeLock = null;
 async function acquireWakeLock() {
-    if (!settings().wakeLock || !('wakeLock' in navigator) || document.hidden) return;
+    if (!settings().wakeLock || !('wakeLock' in navigator) || document.hidden || wakeLock) return;
     try {
         wakeLock = await navigator.wakeLock.request('screen');
         wakeLock.addEventListener('release', () => { wakeLock = null; });
-    } catch (e) {
-        console.debug(LOG, 'wakeLock failed', e);
-    }
+    } catch { /* ignore */ }
 }
 function releaseWakeLock() {
     wakeLock?.release().catch(() => {});
     wakeLock = null;
 }
 
-/* ------------------------------------------------------------------ */
-/* Bark                                                               */
-/* ------------------------------------------------------------------ */
-
-function stripText(t) {
-    return String(t ?? '')
-        .replace(/<[^>]+>/g, '')
-        .replace(/[*_`~#>]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-}
-
-async function sendBark(title, body) {
-    const s = settings();
-    if (!s.barkKey) throw new Error('未填写 Bark Key');
-    const server = (s.barkServer || DEFAULTS.barkServer).replace(/\/+$/, '');
-    const q = new URLSearchParams();
-    if (s.barkGroup) q.set('group', s.barkGroup);
-    if (s.barkSound) q.set('sound', s.barkSound);
-    if (s.barkLevel && s.barkLevel !== 'active') q.set('level', s.barkLevel);
-    if (s.barkOpenUrl) q.set('url', location.href.split('#')[0]);
-    const url = `${server}/${encodeURIComponent(s.barkKey.trim())}/${encodeURIComponent(title)}/${encodeURIComponent(body || ' ')}?${q}`;
-    // no-cors：Bark 服务器无需 CORS，fire-and-forget；keepalive 让请求在页面将被挂起时仍能发出
-    await fetch(url, { method: 'GET', mode: 'no-cors', keepalive: true, cache: 'no-store' });
-}
-
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
 /* 生成生命周期                                                         */
-/* ------------------------------------------------------------------ */
-
-const state = { generating: false, startedAt: 0, timer: null, wentHidden: false, stopped: false };
-
-function shouldRun() {
-    const s = settings();
-    return s.enabled && (!s.onlyOnIOS || isIOS());
-}
+/* ================================================================== */
 
 async function onGenerationStarted(type, _params, dryRun) {
-    if (dryRun || !shouldRun()) return;
-    if (type === 'quiet' && settings().ignoreQuiet) return;
-    if (state.generating) return;
-
-    Object.assign(state, { generating: true, startedAt: Date.now(), wentHidden: document.hidden, stopped: false });
-    setStatus('🟢 生成中，保活已开启');
-    await startAudio();
-    await acquireWakeLock();
-
-    clearTimeout(state.timer);
-    state.timer = setTimeout(() => finish('timeout'), Math.max(1, settings().maxMinutes) * 60_000);
+    if (dryRun || !settings().enabled || state.generating) return;
+    Object.assign(state, {
+        generating: true, genType: type || '', hostedThisGen: false,
+        startedAt: Date.now(), wentHidden: document.hidden,
+    });
+    setStatus(state.serverOk && settings().hostOnServer ? '🟢 生成中（服务端托管）' : '🟡 生成中（无服务端托管）');
+    acquireWakeLock();
+    if (!(state.serverOk && settings().hostOnServer) && !(type === 'quiet' && settings().ignoreQuiet)) {
+        await startAudio();
+        clearTimeout(state.timer);
+        state.timer = setTimeout(() => finish('timeout'), Math.max(1, settings().maxMinutes) * 60_000);
+    }
 }
 
 async function finish(reason) {
@@ -235,47 +398,69 @@ async function finish(reason) {
     state.generating = false;
     clearTimeout(state.timer);
     const s = settings();
-
-    // 先发通知，再释放音频（避免释放后页面立即被冻结导致请求发不出）
     try {
-        const notify = s.barkEnabled && s.barkKey &&
+        // 托管的生成由服务器推送；这里只处理没走托管的情况
+        const notify = !state.hostedThisGen && s.barkEnabled && s.barkKey &&
+            !(state.genType === 'quiet' && s.ignoreQuiet) &&
             (!s.barkOnlyHidden || document.hidden || state.wentHidden) &&
             (reason !== 'stopped' || s.barkOnStop);
         if (notify) {
             const { title, body } = buildMessage(reason);
-            await sendBark(title, body);
+            await sendBarkFromClient(title, body);
         }
     } catch (e) {
         console.warn(LOG, 'Bark failed', e);
     } finally {
         stopAudio();
         releaseWakeLock();
-        const secs = Math.round((Date.now() - state.startedAt) / 1000);
-        setStatus(`⚪ 空闲（上次：${reason}，${secs}s）`);
+        setStatus(`⚪ 空闲（上次：${reason}，${Math.round((Date.now() - state.startedAt) / 1000)}s）`);
     }
+}
+
+function stripText(t) {
+    return String(t ?? '').replace(/<[^>]+>/g, '').replace(/[*_`~#>]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 function buildMessage(reason) {
     const c = ctx();
-    const chat = c.chat || [];
-    const last = chat[chat.length - 1];
+    const last = c.chat?.[c.chat.length - 1];
     const name = c.groupId ? (last?.name || '群聊') : (c.name2 || 'SillyTavern');
-    const len = Math.max(0, Number(settings().barkPreviewLen) || 0);
-    const preview = len ? stripText(last?.mes).slice(0, len) : '';
-
-    if (reason === 'timeout') return { title: `${name}：保活超时`, body: '超过设定时长仍未完成，已停止保活' };
+    const preview = stripText(last?.mes).slice(0, Math.max(0, Number(settings().barkPreviewLen) || 0));
+    if (reason === 'timeout') return { title: `${name}：保活超时`, body: '超过设定时长仍未完成' };
     if (reason === 'stopped') return { title: `${name}：生成已停止`, body: preview };
-    if (!last || last.is_user) return { title: `${name}：生成失败`, body: '没有收到回复，可能是 API 报错或连接被中断' };
+    if (!last || last.is_user) return { title: `${name}：生成失败`, body: '没有收到回复' };
     return { title: `${name} 回复了`, body: preview || '生成完成' };
 }
 
-/* ------------------------------------------------------------------ */
+/** 前端直发 Bark（no-cors，看不到结果，但请求会发出） */
+async function sendBarkFromClient(title, body) {
+    const b = barkConfig();
+    if (!b.key) throw new Error('未填写 Bark Key');
+    const server = (b.server || DEFAULTS.barkServer).replace(/\/+$/, '');
+    const q = new URLSearchParams();
+    if (b.group) q.set('group', b.group);
+    if (b.sound) q.set('sound', b.sound);
+    if (b.level && b.level !== 'active') q.set('level', b.level);
+    if (b.url) q.set('url', b.url);
+    const url = `${server}/${encodeURIComponent(b.key.trim())}/${encodeURIComponent(title)}/${encodeURIComponent(body || ' ')}?${q}`;
+    await originalFetch(url, { mode: 'no-cors', keepalive: true, cache: 'no-store' });
+}
+
+/* ================================================================== */
 /* UI                                                                 */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
 
 function setStatus(text) {
     const el = document.getElementById('ka_status');
     if (el) el.textContent = text;
+}
+
+function updateServerHint() {
+    const el = document.getElementById('ka_server_hint');
+    if (!el) return;
+    el.textContent = state.serverOk
+        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成'
+        : '❌ 未检测到服务端插件（见 README 安装步骤）；目前只能用下方的音频后备方案';
 }
 
 function settingsHtml() {
@@ -288,28 +473,19 @@ function settingsHtml() {
     </div>
     <div class="inline-drawer-content">
       <small id="ka_status">⚪ 空闲</small>
+      <label class="checkbox_label"><input type="checkbox" data-k="enabled"> 启用插件</label>
 
-      <h4>保活</h4>
-      <label class="checkbox_label"><input type="checkbox" data-k="enabled"> 启用</label>
-      <label class="checkbox_label"><input type="checkbox" data-k="onlyOnIOS"> 仅在 iOS / iPadOS 上生效</label>
-      <label class="checkbox_label"><input type="checkbox" data-k="ignoreQuiet"> 忽略后台静默生成（摘要等）</label>
-      <label class="checkbox_label"><input type="checkbox" data-k="wakeLock"> 前台时阻止自动锁屏（Wake Lock）</label>
-      <label>音频保活模式
-        <select class="text_pole" data-k="audioMode">
-          <option value="ambient">ambient 混音（不打断其他音视频，保活较弱）</option>
-          <option value="playback">playback 强保活（会暂停其他 App 的声音）</option>
-          <option value="off">关闭音频保活</option>
-        </select>
-      </label>
-      <small class="ka-hint" id="ka_as_hint"></small>
-      <label>最长保活（分钟）<input class="text_pole" type="number" min="1" max="120" data-k="maxMinutes"></label>
+      <h4>服务端托管（推荐）</h4>
+      <small class="ka-hint" id="ka_server_hint"></small>
+      <label class="checkbox_label"><input type="checkbox" data-k="hostOnServer"> 由服务器托管生成，切后台不中断</label>
+      <label class="checkbox_label"><input type="checkbox" data-k="wakeLock"> 前台时阻止自动锁屏</label>
 
       <h4>Bark 通知</h4>
       <label class="checkbox_label"><input type="checkbox" data-k="barkEnabled"> 生成完成后推送</label>
       <label>服务器 <input class="text_pole" type="text" data-k="barkServer" placeholder="https://api.day.app"></label>
       <label>Key <input class="text_pole" type="password" data-k="barkKey" placeholder="Bark App 里复制的 key"></label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOnlyHidden"> 仅在切到后台 / 锁屏时推送</label>
-      <label class="checkbox_label"><input type="checkbox" data-k="barkOnStop"> 手动停止也推送</label>
+      <label class="checkbox_label"><input type="checkbox" data-k="ignoreQuiet"> 静默生成（摘要等）不推送</label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOpenUrl"> 点击通知打开酒馆</label>
       <label>预览字数 <input class="text_pole" type="number" min="0" max="300" data-k="barkPreviewLen"></label>
       <label>分组 <input class="text_pole" type="text" data-k="barkGroup"></label>
@@ -318,14 +494,21 @@ function settingsHtml() {
         <select class="text_pole" data-k="barkLevel">
           <option value="active">active（默认）</option>
           <option value="timeSensitive">timeSensitive（专注模式下也提醒）</option>
-          <option value="passive">passive（静默入通知中心）</option>
+          <option value="passive">passive（静默进通知中心）</option>
         </select>
       </label>
-      <div class="ka-buttons">
-        <div class="menu_button" id="ka_test_bark">测试 Bark</div>
-        <div class="menu_button" id="ka_test_bg">测试后台保活（30 秒）</div>
-      </div>
-      <small class="ka-hint">「测试后台保活」：点完后立刻切到别的 App 或锁屏，30 秒后若收到 Bark 通知，说明当前模式在你的设备上有效。</small>
+      <div class="ka-buttons"><div class="menu_button" id="ka_test_bark">测试 Bark</div></div>
+
+      <h4>后备：音频保活（仅在没有服务端插件时使用）</h4>
+      <label>模式
+        <select class="text_pole" data-k="audioMode">
+          <option value="off">关闭（推荐）</option>
+          <option value="ambient">ambient 混音（不打断其他声音，保活不可靠）</option>
+          <option value="playback">playback（较稳，但会暂停其他 App 的声音）</option>
+        </select>
+      </label>
+      <label class="checkbox_label"><input type="checkbox" data-k="barkOnStop"> 手动停止也推送（仅后备方案）</label>
+      <label>最长保活（分钟）<input class="text_pole" type="number" min="1" max="120" data-k="maxMinutes"></label>
     </div>
   </div>
 </div>`;
@@ -338,51 +521,42 @@ function bindSettings(root) {
         if (el.type === 'checkbox') el.checked = !!s[k];
         else el.value = s[k];
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
-            const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
-            settings()[k] = v;
+            settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
             if (k === 'audioMode') audioUnlocked = false;
         });
     });
 
-    const hint = root.querySelector('#ka_as_hint');
-    hint.textContent = 'audioSession' in navigator
-        ? '✅ 当前浏览器支持 Audio Session API，ambient/playback 可区分。'
-        : '⚠️ 当前浏览器不支持 Audio Session API（需 iOS 17+ Safari），两种模式效果相同：都会打断其他音频。';
-
     root.querySelector('#ka_test_bark').addEventListener('click', async () => {
         try {
-            await sendBark('SillyTavern 测试', '如果你看到这条，Bark 配置正确 ✅');
-            toastr.success('已发送，请查看手机通知');
+            if (state.serverOk) {
+                const r = await originalFetch(`${PLUGIN}/bark-test`, {
+                    method: 'POST',
+                    headers: ctx().getRequestHeaders(),
+                    body: JSON.stringify({ bark: barkConfig() }),
+                });
+                const j = await r.json();
+                if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+                toastr.success('服务器已推送，请查看手机通知');
+            } else {
+                await sendBarkFromClient('SillyTavern 测试', '前端直发成功（服务端插件未安装）');
+                toastr.info('已从前端发出，请查看手机通知');
+            }
         } catch (e) {
             toastr.error(String(e.message || e));
         }
     });
-
-    root.querySelector('#ka_test_bg').addEventListener('click', async () => {
-        if (state.generating) return toastr.info('正在生成中，稍后再试');
-        Object.assign(state, { generating: true, startedAt: Date.now(), wentHidden: true });
-        await startAudio();
-        setStatus('🧪 测试中：现在切到后台…');
-        const t0 = Date.now();
-        setTimeout(async () => {
-            state.generating = false;
-            const drift = Math.round((Date.now() - t0) / 1000);
-            try {
-                await sendBark('保活测试完成', `计时 ${drift}s（应≈30s；明显更长说明页面曾被冻结）`);
-            } catch (e) { console.warn(LOG, e); }
-            stopAudio();
-            setStatus(`⚪ 测试结束：实际 ${drift}s`);
-        }, 30_000);
-    });
 }
 
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
 
-(function init() {
+(async function init() {
     const c = ctx();
     const ev = c.eventTypes || c.event_types;
     settings();
+
+    installFetchProxy();
+    installAudioUnlock();
 
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     const wrap = document.createElement('div');
@@ -390,22 +564,26 @@ function bindSettings(root) {
     host?.appendChild(wrap);
     bindSettings(wrap);
 
-    installUnlock();
-
     c.eventSource.on(ev.GENERATION_STARTED, onGenerationStarted);
     c.eventSource.on(ev.GENERATION_ENDED, () => finish('ended'));
     c.eventSource.on(ev.GENERATION_STOPPED, () => finish('stopped'));
 
     document.addEventListener('visibilitychange', () => {
-        if (!state.generating) return;
+        reportVisibility();
         if (document.hidden) {
-            state.wentHidden = true;
-        } else {
-            // 回到前台：如果音频被打断了，重新拉起；重新申请 wake lock（切后台会自动释放）
-            if (audioEl?.paused && settings().audioMode !== 'off') startAudio();
+            if (state.generating) state.wentHidden = true;
+            return;
+        }
+        // 回到前台：主动踢掉可能已经半死的连接，立即续传
+        for (const live of liveStreams) live.kick();
+        if (state.generating) {
             acquireWakeLock();
+            if (audioEl?.paused && settings().audioMode !== 'off' && !state.hostedThisGen) startAudio();
         }
     });
+    window.addEventListener('pagehide', reportVisibility);
 
-    console.log(LOG, 'loaded', { iOS: isIOS(), audioSession: 'audioSession' in navigator });
+    await detectServer();
+    reportVisibility();
+    console.log(LOG, 'loaded', { serverHosted: state.serverOk });
 })();
