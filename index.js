@@ -31,6 +31,8 @@ const DEFAULTS = Object.freeze({
     barkPrivacy: false,              // 隐私模式：通知不显示正文
     barkCustomTitle: '新消息',
     barkCustomBody: '你有一条新消息',
+    barkIcon: true,                  // 通知左侧显示角色头像
+    barkIconUrl: '',                 // 自定义头像直链（留空用当前角色头像）
     barkGroup: 'SillyTavern',
     barkSound: '',
     barkLevel: 'active',
@@ -59,6 +61,67 @@ function settings() {
     for (const k of LEGACY_KEYS) delete obj[k];
     store[MODULE] = settingsRef = obj;
     return obj;
+}
+
+/* ------------------------------------------------------------------ */
+/* 通知头像                                                            */
+/* ------------------------------------------------------------------ */
+
+/** 裁好的头像缓存：头像地址 → JPEG data URL */
+const avatarCache = new Map();
+
+/** 当前角色的头像地址；群聊取正在发言的角色，没有再取群头像 */
+function currentAvatarSrc() {
+    const c = ctx();
+    const ch = c.characters?.[c.characterId];
+    if (ch?.avatar && ch.avatar !== 'none') {
+        return c.getThumbnailUrl ? c.getThumbnailUrl('avatar', ch.avatar) : `/thumbnail?type=avatar&file=${encodeURIComponent(ch.avatar)}`;
+    }
+    if (c.groupId) {
+        const g = c.groups?.find(x => x.id === c.groupId);
+        if (g?.avatar_url) return g.avatar_url;
+    }
+    return '';
+}
+
+/** 把头像裁成 120×120 的 JPEG（取水平居中、偏上的正方形，人像的脸一般在上部） */
+async function cropAvatar(src) {
+    if (avatarCache.has(src)) return avatarCache.get(src);
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    const w = img.naturalWidth, h = img.naturalHeight, side = Math.min(w, h);
+    if (!side) return '';
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 120;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#fff'; // 透明 PNG 转 JPEG 时避免变成黑底
+    g.fillRect(0, 0, 120, 120);
+    g.drawImage(img, (w - side) / 2, Math.max(0, (h - side) * 0.2), side, side, 0, 0, 120, 120);
+    const url = canvas.toDataURL('image/jpeg', 0.82);
+    avatarCache.set(src, url);
+    return url;
+}
+
+/**
+ * 通知用的头像：自定义直链优先；否则用当前角色头像（交给服务端生成 iPhone 能直接拉取的链接）。
+ * 隐私模式下不自动带角色头像（头像本身也会暴露是谁），只用自定义直链。
+ */
+async function notifyIcon() {
+    const s = settings();
+    if (!s.barkIcon) return null;
+    const custom = String(s.barkIconUrl || '').trim();
+    if (custom) return /^https?:\/\/\S+$/i.test(custom) ? { url: custom } : null;
+    if (s.barkPrivacy) return null;
+    const src = currentAvatarSrc();
+    if (!src) return null;
+    try {
+        const data = await Promise.race([cropAvatar(src), sleep(1500).then(() => '')]);
+        return data ? { data, base: location.origin } : null;
+    } catch (e) {
+        console.debug(LOG, 'avatar crop failed', e);
+        return null;
+    }
 }
 
 function barkConfig() {
@@ -134,6 +197,7 @@ async function hostedFetch(target, init) {
         privacy: s.barkPrivacy ? { title: s.barkCustomTitle, body: s.barkCustomBody } : null,
         bark: barkConfig(),
     };
+    if (notify.enabled) notify.icon = await notifyIcon();
     // 服务端插件还是旧版（不认识 privacy）时：不发角色名、不发预览，避免正文泄露
     if (notify.privacy && !serverSupportsPrivacy()) {
         notify.previewLen = 0;
@@ -380,6 +444,24 @@ function installFetchProxy() {
 }
 
 /* ================================================================== */
+/* 输入框左侧菜单底部的「刷新网页」：主屏幕 PWA 没有刷新键                 */
+/* ================================================================== */
+
+const RELOAD_ICON = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+
+function installReloadMenuItem() {
+    const menu = document.querySelector('#options_content, #options .options-content');
+    if (!menu || document.getElementById('option_ka_reload')) return;
+    menu.appendChild(document.createElement('hr'));
+    const a = document.createElement('a');
+    a.id = 'option_ka_reload';
+    a.innerHTML = `<i class="fa-lg ka-svg-icon">${RELOAD_ICON}</i><span>刷新网页</span>`;
+    a.addEventListener('click', () => location.reload());
+    menu.appendChild(a);
+}
+
+/* ================================================================== */
 /* 页面刷新 / 新开标签页后，补回服务器上已完成（或仍在生成）的回复         */
 /* ================================================================== */
 
@@ -530,6 +612,8 @@ function updatePrivacyUI() {
     const on = !!settings().barkPrivacy;
     const fields = document.getElementById('ka_privacy_fields');
     const len = document.getElementById('ka_preview_len');
+    const iconFields = document.getElementById('ka_icon_fields');
+    if (iconFields) iconFields.style.display = settings().barkIcon ? '' : 'none';
     const warn = document.getElementById('ka_privacy_warn');
     if (fields) fields.style.display = on ? '' : 'none';
     if (len) len.style.display = on ? 'none' : '';
@@ -578,6 +662,11 @@ function settingsHtml() {
         <small class="ka-hint">可用 {{char}} 代表角色名；不想露出角色名就别写。生成失败等系统通知照常显示原因，但标题不带角色名。</small>
         <small class="ka-hint" id="ka_privacy_warn" style="display:none">⚠️ 服务端插件是旧版，暂不支持自定义文字：目前会推送「SillyTavern 回复了 / 生成完成，点开查看」，不含正文和角色名。在服务器上更新插件并重启即可。</small>
       </div>
+      <label class="checkbox_label"><input type="checkbox" data-k="barkIcon"> 通知显示角色头像</label>
+      <div id="ka_icon_fields">
+        <label>自定义通知头像直链（可选，留空自动使用当前角色头像）<input class="text_pole" type="text" data-k="barkIconUrl" placeholder="https://…/avatar.jpg"></label>
+        <small class="ka-hint">头像由 iPhone 直接从酒馆地址拉取，酒馆需要能从公网用 https 访问。隐私模式下不自动使用角色头像，只用这里填的直链。</small>
+      </div>
       <label id="ka_preview_len">预览字数 <input class="text_pole" type="number" min="0" max="300" data-k="barkPreviewLen"></label>
       <label>分组 <input class="text_pole" type="text" data-k="barkGroup"></label>
       <label>铃声 <input class="text_pole" type="text" data-k="barkSound" placeholder="留空默认，如 minuet"></label>
@@ -603,7 +692,7 @@ function bindSettings(root) {
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
-            if (k === 'barkPrivacy') updatePrivacyUI();
+            if (k === 'barkPrivacy' || k === 'barkIcon') updatePrivacyUI();
         });
     });
 
@@ -617,11 +706,11 @@ function bindSettings(root) {
             const r = await originalFetch(`${PLUGIN}/bark-test`, {
                 method: 'POST',
                 headers: ctx().getRequestHeaders(),
-                body: JSON.stringify({ bark: barkConfig() }),
+                body: JSON.stringify({ bark: barkConfig(), icon: await notifyIcon() }),
             });
             const j = await r.json();
             if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-            toastr.success('服务器已推送，请查看手机通知');
+            toastr.success(j.icon ? '服务器已推送（带头像），请查看手机通知' : '服务器已推送，请查看手机通知');
         } catch (e) {
             toastr.error(String(e.message || e));
         }
@@ -636,6 +725,7 @@ function bindSettings(root) {
     settings();
 
     installFetchProxy();
+    installReloadMenuItem();
 
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     const wrap = document.createElement('div');

@@ -6,3 +6,5 @@
 #ka_status { display: block; margin-bottom: 6px; }
 /* 酒馆全局给 .menu_button 设了 width: min-content，中文会被挤成一字一行 */
 .ka-settings .menu_button { width: fit-content; white-space: nowrap; padding: 4px 12px; }
+/* 「刷新网页」菜单项的 SVG 图标：和 Font Awesome 图标同样大小、居中 */
+#option_ka_reload .ka-svg-icon svg { display: block; }
