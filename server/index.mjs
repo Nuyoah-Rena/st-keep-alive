@@ -17,7 +17,7 @@ export const info = {
     description: '服务端托管生成：手机切后台不中断，完成后推送 Bark',
 };
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const LOG = '[st-keep-alive]';
 
 /** 只允许转发到这些生成接口（精确匹配） */
@@ -40,6 +40,28 @@ const clientHidden = new Map();
 const CLIENT_STATE_TTL_MS = 24 * 3600_000;
 const clientKey = (user, clientId) => `${user}\u0000${clientId || '_'}`;
 const cleanClientId = (v) => (typeof v === 'string' && /^[\w-]{1,64}$/.test(v) ? v : '');
+
+/** 只保留补回需要的几个字段，防止前端塞大对象 */
+function cleanAnchor(a) {
+    if (!a || typeof a !== 'object') return null;
+    const str = (v) => (typeof v === 'string' ? v.slice(0, 300) : '');
+    return {
+        chatId: str(a.chatId),
+        groupId: str(a.groupId),
+        type: str(a.type),
+        userIdx: Number.isInteger(a.userIdx) ? a.userIdx : -1,
+        userSendDate: str(a.userSendDate),
+    };
+}
+
+/** 发起这次生成的页面是否还「在场」：有连接在收且没上报切后台 */
+function ownerActive(task) {
+    const hidden = clientHidden.get(clientKey(task.user, task.clientId))?.hidden === true;
+    return task.listeners.size > 0 && !hidden;
+}
+
+/** 别的页面已认领这个任务 → 本页面不能再拉 */
+const claimedByOther = (task, clientId) => !!task.claimedBy && task.claimedBy !== clientId;
 let sweepTimer = null;
 
 /**
@@ -60,6 +82,9 @@ let sweepTimer = null;
  * @property {number} updatedAt
  * @property {object} notify
  * @property {string} preview
+ * @property {object|null} anchor     发起生成时聊天的位置，用于页面刷新后补回
+ * @property {boolean} stream         请求是否为流式
+ * @property {string} claimedBy       已被哪个页面认领（补回或正常收完）；其他页面再来拉流会得到 409
  */
 
 const userOf = (req) => req.user?.profile?.handle ?? '_default';
@@ -311,7 +336,7 @@ export async function init(router) {
     router.get('/ping', (_req, res) => res.json({ ok: true, version: VERSION }));
 
     router.post('/submit', (req, res) => {
-        const { target, body, notify } = req.body || {};
+        const { target, body, notify, anchor } = req.body || {};
         const clientId = cleanClientId(req.body?.clientId);
         if (!TARGETS.has(target)) return res.status(400).json({ error: 'target not allowed' });
         if (typeof body !== 'string' || !body) return res.status(400).json({ error: 'body must be a JSON string' });
@@ -326,6 +351,7 @@ export async function init(router) {
             id: crypto.randomUUID(),
             user,
             clientId,
+            target,
             status: 'running',
             httpStatus: 0,
             contentType: '',
@@ -340,6 +366,9 @@ export async function init(router) {
             updatedAt: Date.now(),
             notify: notify && typeof notify === 'object' ? notify : null,
             preview: '',
+            anchor: cleanAnchor(anchor),
+            stream: (() => { try { return JSON.parse(body)?.stream === true; } catch { return false; } })(),
+            claimedBy: '',
         };
         tasks.set(task.id, task);
         startUpstream(req, task, target, body);
@@ -350,6 +379,7 @@ export async function init(router) {
     router.get('/stream/:id', async (req, res) => {
         const task = getOwnTask(req, res);
         if (!task) return;
+        if (claimedByOther(task, cleanClientId(req.query.client))) return res.status(409).json({ claimed: true });
         // 非流式请求要等上游整段生成完才有响应头；最多等 25 秒，避免被反代（1Panel 默认 60 秒）掐断
         const ready = await Promise.race([task.headersReady.then(() => true), new Promise(r => setTimeout(r, 25_000, false))]);
         if (!ready) return res.status(202).json({ pending: true });
@@ -397,7 +427,10 @@ export async function init(router) {
     router.get('/meta/:id', (req, res) => {
         const task = getOwnTask(req, res);
         if (!task) return;
-        res.json({ status: task.status, httpStatus: task.httpStatus, total: task.total, error: task.error });
+        res.json({
+            status: task.status, httpStatus: task.httpStatus, total: task.total, error: task.error,
+            claimedByOther: claimedByOther(task, cleanClientId(req.query.client)),
+        });
     });
 
     router.post('/abort/:id', (req, res) => {
@@ -408,9 +441,36 @@ export async function init(router) {
     });
 
     /** 前端确认已完整收到，提前释放内存 */
+    /** 不立即删除：留到过期，让还没醒来的旧页面来拉流时拿到 409（被认领）而不是 404 */
     router.post('/ack/:id', (req, res) => {
         const task = tasks.get(String(req.params.id));
-        if (task && task.user === userOf(req) && task.status !== 'running') tasks.delete(task.id);
+        if (task && task.user === userOf(req) && task.status !== 'running') {
+            task.claimedBy ||= cleanClientId(req.body?.clientId) || '_acked';
+            task.chunks = []; // 已完整收下，内容不再需要，释放内存
+        }
+        res.json({ ok: true });
+    });
+
+    /** 可补回的任务：本用户、主生成、未被认领、发起页面已不在场 */
+    router.get('/pending', (req, res) => {
+        const me = cleanClientId(req.query.client);
+        const list = [];
+        for (const t of tasks.values()) {
+            if (t.user !== userOf(req) || !t.anchor || t.claimedBy || t.clientId === me) continue;
+            if (t.status !== 'done' && t.status !== 'running') continue;
+            if (ownerActive(t)) continue;
+            list.push({ id: t.id, anchor: t.anchor, target: t.target, stream: t.stream, status: t.status });
+        }
+        res.json(list);
+    });
+
+    /** 认领：同一任务只允许一个页面补回 */
+    router.post('/claim/:id', (req, res) => {
+        const task = getOwnTask(req, res);
+        if (!task) return;
+        const me = cleanClientId(req.body?.clientId);
+        if (!me || claimedByOther(task, me) || ownerActive(task)) return res.status(409).json({ claimed: true });
+        task.claimedBy = me;
         res.json({ ok: true });
     });
 

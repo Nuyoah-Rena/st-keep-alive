@@ -38,12 +38,15 @@ const lastMes = page => page.evaluate(() => { const c=SillyTavern.getContext().c
     await setupApi(page, 'mock-n40-d150');
     const hosted=[]; page.on('request', r=>{ if(r.url().includes('/st-keep-alive/submit')) hosted.push(r.url()); });
     await send(page, '你好');
-    await page.waitForTimeout(1500); await ctx.setOffline(true); await page.waitForTimeout(4000); await ctx.setOffline(false);
+    let streamReqsA = 0; page.on('request', r => { if (r.url().includes('/st-keep-alive/stream/')) streamReqsA++; });
+    await page.waitForTimeout(1500); await ctx.setOffline(true);
+    await page.evaluate(() => globalThis.__stKeepAlive.kickAll()); // 断网模拟切不断已建立的连接，手动掐断
+    await page.waitForTimeout(4000); await ctx.setOffline(false);
     await page.waitForFunction(() => /第39句/.test(SillyTavern.getContext().chat.at(-1)?.mes || ''), null, {timeout:30000}).catch(()=>{});
     await page.waitForTimeout(1500);
     const m = await lastMes(page); const s = seq(m.mes);
     check('界面发送走了服务端托管', hosted.length===1);
-    check('界面发送 + 中途断网 4 秒：回复完整写入聊天', !m.is_user && s.n===40 && s.ok, `${s.n}/40 段，有序=${s.ok}`);
+    check('界面发送 + 中途断网 4 秒：回复完整写入聊天', !m.is_user && s.n===40 && s.ok && streamReqsA >= 2, `${s.n}/40 段，有序=${s.ok}，断开后重连 ${streamReqsA - 1} 次`);
     check('无报错弹窗 / 页面异常', (await toastErr()).length===0 && errors.length===0, JSON.stringify([...(await toastErr()), ...errors]).slice(0,200));
     // ---------- B. 点停止按钮 ----------
     const abortReqs=[]; page.on('request', r=>{ if(r.url().includes('/st-keep-alive/abort/')) abortReqs.push(1); });
