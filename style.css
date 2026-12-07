@@ -1,5 +1,8 @@
-.ka-settings label { display: block; margin: 4px 0; }
+.ka-settings label:not(.checkbox_label) { display: block; margin: 4px 0; }
+.ka-settings .checkbox_label { margin: 4px 0; }
 .ka-settings h4 { margin: 10px 0 4px; }
 .ka-settings .ka-hint { display: block; opacity: .7; margin: 2px 0 6px; }
 .ka-settings .ka-buttons { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 #ka_status { display: block; margin-bottom: 6px; }
+/* 酒馆全局给 .menu_button 设了 width: min-content，中文会被挤成一字一行 */
+.ka-settings .menu_button { width: fit-content; white-space: nowrap; padding: 4px 12px; }

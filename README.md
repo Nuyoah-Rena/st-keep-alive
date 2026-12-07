@@ -32,10 +32,19 @@ grep enableServerPlugins config.yaml   # 应显示 enableServerPlugins: true
 
 **3. 重启酒馆**
 
+先看酒馆的 pm2 进程叫什么名字（`name` 那一列）：
+
 ```bash
-pm2 list                 # 看酒馆进程叫什么名字
-pm2 restart <名字>
-pm2 logs <名字> --lines 50 | grep st-keep-alive
+pm2 list
+```
+
+把下面第一行的 `sillytavern` 改成你的进程名，再整段复制执行：
+
+```bash
+ST_NAME=sillytavern
+pm2 restart "$ST_NAME"
+sleep 3
+pm2 logs "$ST_NAME" --lines 50 --nostream | grep st-keep-alive
 ```
 
 看到 `[st-keep-alive] loaded v2.0.0` 即成功。
@@ -56,8 +65,12 @@ https://github.com/nuyoah-rena/st-keep-alive
 
 ### 更新
 
+同样先把 `sillytavern` 改成你的进程名：
+
 ```bash
-cd ~/SillyTavern/plugins/st-keep-alive && git pull && pm2 restart <名字>
+ST_NAME=sillytavern
+cd ~/SillyTavern/plugins/st-keep-alive && git pull
+pm2 restart "$ST_NAME"
 ```
 
 前端扩展在酒馆的扩展管理里更新。
