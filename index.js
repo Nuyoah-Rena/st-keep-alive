@@ -27,6 +27,9 @@ const DEFAULTS = Object.freeze({
     barkKey: '',
     barkOnlyHidden: true,
     barkPreviewLen: 80,
+    barkPrivacy: false,              // 隐私模式：通知不显示正文
+    barkCustomTitle: '新消息',
+    barkCustomBody: '你有一条新消息',
     barkGroup: 'SillyTavern',
     barkSound: '',
     barkLevel: 'active',
@@ -71,6 +74,7 @@ function barkConfig() {
 
 const state = {
     serverOk: false,
+    serverVersion: '',
     generating: false,
     genType: '',
     hostedThisGen: false,
@@ -109,8 +113,14 @@ async function hostedFetch(target, init) {
         onlyHidden: s.barkOnlyHidden,
         previewLen: s.barkPreviewLen,
         charName: ctx().groupId ? (ctx().groups?.find(g => g.id === ctx().groupId)?.name || '群聊') : (ctx().name2 || ''),
+        privacy: s.barkPrivacy ? { title: s.barkCustomTitle, body: s.barkCustomBody } : null,
         bark: barkConfig(),
     };
+    // 服务端插件还是旧版（不认识 privacy）时：不发角色名、不发预览，避免正文泄露
+    if (notify.privacy && !serverSupportsPrivacy()) {
+        notify.previewLen = 0;
+        notify.charName = '';
+    }
 
     let submit;
     try {
@@ -292,11 +302,18 @@ function maybeRedetect() {
     detectServer();
 }
 
+function serverSupportsPrivacy() {
+    const [a, b] = String(state.serverVersion).split('.').map(Number);
+    return a > 2 || (a === 2 && b >= 1);
+}
+
 async function detectServer() {
     lastDetect = Date.now();
     try {
         const r = await originalFetch(`${PLUGIN}/ping`, { headers: ctx().getRequestHeaders(), cache: 'no-store' });
-        state.serverOk = r.ok && (await r.json())?.ok === true;
+        const j = r.ok ? await r.json() : null;
+        state.serverOk = j?.ok === true;
+        state.serverVersion = String(j?.version || '');
     } catch {
         state.serverOk = false;
     }
@@ -359,7 +376,19 @@ function setStatus(text) {
     if (el) el.textContent = text;
 }
 
+/** 隐私模式开着时显示自定义文字输入框、隐藏「预览字数」，反之亦然 */
+function updatePrivacyUI() {
+    const on = !!settings().barkPrivacy;
+    const fields = document.getElementById('ka_privacy_fields');
+    const len = document.getElementById('ka_preview_len');
+    const warn = document.getElementById('ka_privacy_warn');
+    if (fields) fields.style.display = on ? '' : 'none';
+    if (len) len.style.display = on ? 'none' : '';
+    if (warn) warn.style.display = on && state.serverOk && !serverSupportsPrivacy() ? '' : 'none';
+}
+
 function updateServerHint() {
+    updatePrivacyUI();
     const el = document.getElementById('ka_server_hint');
     if (!el) return;
     el.textContent = state.serverOk
@@ -393,7 +422,14 @@ function settingsHtml() {
       <label class="checkbox_label"><input type="checkbox" data-k="barkOnlyHidden"> 仅在切到后台 / 锁屏时推送</label>
       <label class="checkbox_label"><input type="checkbox" data-k="ignoreQuiet"> 静默生成（摘要等）不推送</label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOpenUrl"> 点击通知打开酒馆</label>
-      <label>预览字数 <input class="text_pole" type="number" min="0" max="300" data-k="barkPreviewLen"></label>
+      <label class="checkbox_label"><input type="checkbox" data-k="barkPrivacy"> 隐私模式：不显示回复正文，改用自定义文字</label>
+      <div id="ka_privacy_fields">
+        <label>通知标题 <input class="text_pole" type="text" data-k="barkCustomTitle" placeholder="新消息"></label>
+        <label>通知内容 <input class="text_pole" type="text" data-k="barkCustomBody" placeholder="你有一条新消息"></label>
+        <small class="ka-hint">可用 {{char}} 代表角色名；不想露出角色名就别写。生成失败等系统通知照常显示原因，但标题不带角色名。</small>
+        <small class="ka-hint" id="ka_privacy_warn" style="display:none">⚠️ 服务端插件是旧版，暂不支持自定义文字：目前会推送「SillyTavern 回复了 / 生成完成，点开查看」，不含正文和角色名。在服务器上更新插件并重启即可。</small>
+      </div>
+      <label id="ka_preview_len">预览字数 <input class="text_pole" type="number" min="0" max="300" data-k="barkPreviewLen"></label>
       <label>分组 <input class="text_pole" type="text" data-k="barkGroup"></label>
       <label>铃声 <input class="text_pole" type="text" data-k="barkSound" placeholder="留空默认，如 minuet"></label>
       <label>级别
@@ -418,6 +454,7 @@ function bindSettings(root) {
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
+            if (k === 'barkPrivacy') updatePrivacyUI();
         });
     });
 
@@ -456,6 +493,7 @@ function bindSettings(root) {
     wrap.innerHTML = settingsHtml();
     host?.appendChild(wrap);
     bindSettings(wrap);
+    updatePrivacyUI();
 
     c.eventSource.on(ev.GENERATION_STARTED, onGenerationStarted);
     c.eventSource.on(ev.GENERATION_ENDED, () => finish('ended'));
