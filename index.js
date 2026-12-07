@@ -44,10 +44,19 @@ const originalFetch = window.fetch.bind(window);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const abortError = () => new DOMException('The user aborted a request.', 'AbortError');
 
+/** 每个页面实例一个 ID：手机和电脑同时开酒馆时，前后台状态互不覆盖。
+ *  crypto.randomUUID 只在 HTTPS 下可用，HTTP 访问时退回随机字符串 */
+const clientId = (globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`);
+
+let settingsRef = null;
 function settings() {
     const store = ctx().extensionSettings;
-    store[MODULE] = Object.assign({}, DEFAULTS, store[MODULE] || {});
-    return store[MODULE];
+    if (settingsRef && store[MODULE] === settingsRef) return settingsRef;
+    const obj = store[MODULE] && typeof store[MODULE] === 'object' ? store[MODULE] : {};
+    for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in obj)) obj[k] = v;
+    store[MODULE] = settingsRef = obj;
+    return obj;
 }
 
 function barkConfig() {
@@ -112,7 +121,7 @@ async function hostedFetch(target, init) {
         submit = await originalFetch(`${PLUGIN}/submit`, {
             method: 'POST',
             headers: ctx().getRequestHeaders(),
-            body: JSON.stringify({ target, body: init.body, notify }),
+            body: JSON.stringify({ target, body: init.body, notify, clientId }),
             signal,
         });
     } catch (e) {
@@ -121,7 +130,7 @@ async function hostedFetch(target, init) {
         return null;
     }
     if (!submit.ok) {
-        if (submit.status === 404) state.serverOk = false;
+        if (submit.status === 404) { state.serverOk = false; updateServerHint(); }
         console.warn(LOG, `submit HTTP ${submit.status}, falling back to direct request`);
         return null;
     }
@@ -158,7 +167,11 @@ async function hostedFetch(target, init) {
                     signal: live.conn.signal,
                 });
                 if (r.status === 404) throw Object.assign(new Error('后台任务已过期或不存在'), { fatal: true });
-                if (r.status === 202) { attempt = -1; continue; } // 上游还没出响应头，接着等
+                if (r.status === 202) { // 上游还没出响应头：稍等再问，不计入失败次数
+                    attempt = -1;
+                    await sleep(300);
+                    continue;
+                }
                 if (!r.ok) throw new Error(`stream HTTP ${r.status}`);
                 return r;
             } catch (e) {
@@ -183,13 +196,16 @@ async function hostedFetch(target, init) {
     let idleTimer = null;
     const armIdle = () => {
         clearTimeout(idleTimer);
+        const armedConn = live.conn;
         // 40 秒没有新数据：问一下服务器，若服务器那边已经有更多数据，说明连接已经半死，重连
         idleTimer = setTimeout(async () => {
+            if (live.conn !== armedConn) return; // 已经换了新连接，旧定时器作废
             try {
                 const m = await (await originalFetch(`${PLUGIN}/meta/${taskId}`, { headers: ctx().getRequestHeaders() })).json();
+                if (live.conn !== armedConn) return;
                 if (m.total > live.offset || m.status !== 'running') live.kick();
                 else armIdle();
-            } catch { armIdle(); }
+            } catch { if (live.conn === armedConn) armIdle(); }
         }, 40_000);
     };
 
@@ -199,6 +215,7 @@ async function hostedFetch(target, init) {
                 try {
                     armIdle();
                     const { done: eof, value } = await reader.read();
+                    if (eof) clearTimeout(idleTimer);
                     if (!eof) {
                         live.offset += value.byteLength;
                         controller.enqueue(value);
@@ -229,6 +246,7 @@ async function hostedFetch(target, init) {
                     }
                     console.debug(LOG, 'stream interrupted, resuming at', live.offset, e?.message);
                 }
+                clearTimeout(idleTimer);
                 // 重连续传
                 try {
                     reader = (await connect()).body.getReader();
@@ -269,7 +287,17 @@ function installFetchProxy() {
     };
 }
 
+let lastDetect = 0;
+/** 启动时检测失败（网络抖动、酒馆重启中）不应让整次会话永久降级：回到前台 / 重新联网时再测 */
+function maybeRedetect() {
+    const s = settings();
+    if (state.serverOk || !s.enabled || !s.hostOnServer) return;
+    if (Date.now() - lastDetect < 10_000) return;
+    detectServer();
+}
+
 async function detectServer() {
+    lastDetect = Date.now();
     try {
         const r = await originalFetch(`${PLUGIN}/ping`, { headers: ctx().getRequestHeaders(), cache: 'no-store' });
         state.serverOk = r.ok && (await r.json())?.ok === true;
@@ -286,7 +314,7 @@ function reportVisibility() {
     originalFetch(`${PLUGIN}/visibility`, {
         method: 'POST',
         headers: ctx().getRequestHeaders(),
-        body: JSON.stringify({ hidden: document.hidden }),
+        body: JSON.stringify({ hidden: document.hidden, clientId }),
         keepalive: true,
     }).catch(() => {});
 }
@@ -477,6 +505,7 @@ function settingsHtml() {
 
       <h4>服务端托管（推荐）</h4>
       <small class="ka-hint" id="ka_server_hint"></small>
+      <div class="ka-buttons"><div class="menu_button" id="ka_redetect">重新检测服务端插件</div></div>
       <label class="checkbox_label"><input type="checkbox" data-k="hostOnServer"> 由服务器托管生成，切后台不中断</label>
       <label class="checkbox_label"><input type="checkbox" data-k="wakeLock"> 前台时阻止自动锁屏</label>
 
@@ -525,6 +554,10 @@ function bindSettings(root) {
             ctx().saveSettingsDebounced();
             if (k === 'audioMode') audioUnlocked = false;
         });
+    });
+
+    root.querySelector('#ka_redetect').addEventListener('click', async () => {
+        toastr.info((await detectServer()) ? '已连接服务端插件' : '仍未检测到服务端插件');
     });
 
     root.querySelector('#ka_test_bark').addEventListener('click', async () => {
@@ -576,12 +609,14 @@ function bindSettings(root) {
         }
         // 回到前台：主动踢掉可能已经半死的连接，立即续传
         for (const live of liveStreams) live.kick();
+        maybeRedetect();
         if (state.generating) {
             acquireWakeLock();
             if (audioEl?.paused && settings().audioMode !== 'off' && !state.hostedThisGen) startAudio();
         }
     });
     window.addEventListener('pagehide', reportVisibility);
+    window.addEventListener('online', maybeRedetect);
 
     await detectServer();
     reportVisibility();
