@@ -35,14 +35,18 @@ const PREVIEW_KEEP = 600;            // 用于 Bark 预览的正文最多保留�
 
 /** @type {Map<string, Task>} */
 const tasks = new Map();
-/** 每个用户最近一次上报的页面可见性 */
-const userHidden = new Map();
+/** 每个页面实例（user + clientId）最近一次上报的可见性 */
+const clientHidden = new Map();
+const CLIENT_STATE_TTL_MS = 24 * 3600_000;
+const clientKey = (user, clientId) => `${user}\u0000${clientId || '_'}`;
+const cleanClientId = (v) => (typeof v === 'string' && /^[\w-]{1,64}$/.test(v) ? v : '');
 let sweepTimer = null;
 
 /**
  * @typedef {object} Task
  * @property {string} id
  * @property {string} user
+ * @property {string} clientId
  * @property {'running'|'done'|'error'|'aborted'} status
  * @property {number} httpStatus
  * @property {string} contentType
@@ -169,8 +173,10 @@ async function sendBark(bark, title, body) {
 function maybeNotify(task, hadListener) {
     const n = task.notify;
     if (!n?.enabled || !n.bark?.key || task.status === 'aborted') return;
-    // 前端切后台时会主动上报；没上报成功时，以「此刻没有任何连接在接收」作为后台的判据
-    const hidden = userHidden.get(task.user)?.hidden === true || !hadListener;
+    // 两个判据任一成立即视为后台：
+    // 1) 发起这次生成的那个页面上报过「已切后台」（只看它自己，不受其他设备影响）
+    // 2) 任务结束时已没有任何 stream 连接在接收（上报没发出去时的兜底）
+    const hidden = clientHidden.get(clientKey(task.user, task.clientId))?.hidden === true || !hadListener;
     if (n.onlyHidden && !hidden) return;
 
     const name = n.charName || 'SillyTavern';
@@ -290,6 +296,7 @@ export async function init(router) {
             if (t.status === 'running' && now - t.createdAt > MAX_RUN_MS) t.abort?.();
             if (t.status !== 'running' && now - t.updatedAt > DONE_TTL_MS) tasks.delete(id);
         }
+        for (const [k, v] of clientHidden) if (now - v.at > CLIENT_STATE_TTL_MS) clientHidden.delete(k);
     }, 60_000);
     sweepTimer.unref?.();
 
@@ -297,6 +304,7 @@ export async function init(router) {
 
     router.post('/submit', (req, res) => {
         const { target, body, notify } = req.body || {};
+        const clientId = cleanClientId(req.body?.clientId);
         if (!TARGETS.has(target)) return res.status(400).json({ error: 'target not allowed' });
         if (typeof body !== 'string' || !body) return res.status(400).json({ error: 'body must be a JSON string' });
 
@@ -309,6 +317,7 @@ export async function init(router) {
         const task = {
             id: crypto.randomUUID(),
             user,
+            clientId,
             status: 'running',
             httpStatus: 0,
             contentType: '',
@@ -399,7 +408,7 @@ export async function init(router) {
 
     /** 前端在 visibilitychange 时上报，用于「仅后台时推送」 */
     router.post('/visibility', (req, res) => {
-        userHidden.set(userOf(req), { hidden: !!req.body?.hidden, at: Date.now() });
+        clientHidden.set(clientKey(userOf(req), cleanClientId(req.body?.clientId)), { hidden: !!req.body?.hidden, at: Date.now() });
         res.json({ ok: true });
     });
 
