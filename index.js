@@ -5,6 +5,7 @@
  *   拦截酒馆发往生成接口的请求 → 交给服务端插件托管 → 手机切后台 / 断网时生成照常在服务器上跑完
  *   → 回到前台后按字节偏移续传，酒馆原生逻辑（正则、世界书、自动保存）照常工作
  *   → 完成后由服务器推送 Bark。全程不碰音频，不影响看视频听歌。
+ *   → 页面被刷新 / 新开标签页（比如点 Bark 通知）后，自动把服务器上的回复补回聊天
  */
 
 const MODULE = 'ios_keep_alive_bark';
@@ -79,6 +80,7 @@ const state = {
     genType: '',
     hostedThisGen: false,
     startedAt: 0,
+    replay: null,       // 补回时要重放的任务 { id, target, stream }
 };
 
 /** 正在续传的托管流，回到前台时要逐个踢一下 */
@@ -101,10 +103,26 @@ function waitVisible() {
     });
 }
 
+/** 发起生成时记下聊天位置（最后一条用户消息），页面刷新后据此判断回复是否缺失 */
+function makeAnchor() {
+    const c = ctx();
+    const chat = c.chat || [];
+    let i = chat.length - 1;
+    while (i >= 0 && !chat[i]?.is_user) i--;
+    return {
+        chatId: String(c.getCurrentChatId?.() ?? ''),
+        groupId: c.groupId ? String(c.groupId) : '',
+        type: state.genType || 'normal',
+        userIdx: i,
+        userSendDate: i >= 0 ? String(chat[i].send_date ?? '') : '',
+    };
+}
+
 async function hostedFetch(target, init) {
     const signal = init.signal;
     if (signal?.aborted) throw abortError();
     const s = settings();
+    const isMain = state.generating && !state.hostedThisGen && state.genType !== 'quiet';
 
     const notify = {
         // 每次生成只为第一个请求推送，避免生成途中夹带的其他请求重复通知
@@ -127,7 +145,7 @@ async function hostedFetch(target, init) {
         submit = await originalFetch(`${PLUGIN}/submit`, {
             method: 'POST',
             headers: ctx().getRequestHeaders(),
-            body: JSON.stringify({ target, body: init.body, notify, clientId }),
+            body: JSON.stringify({ target, body: init.body, notify, clientId, anchor: isMain ? makeAnchor() : null }),
             signal,
         });
     } catch (e) {
@@ -144,14 +162,50 @@ async function hostedFetch(target, init) {
     const { taskId } = await submit.json();
     if (state.generating) state.hostedThisGen = true;
     console.debug(LOG, 'hosted task', taskId);
+    return streamTask(taskId, signal);
+}
 
-    const live = { offset: 0, conn: null, userAborted: false, kick: () => live.conn?.abort() };
+/** 这条回复已被另一个页面补回：本页面的状态已过时，不能再让酒馆保存，直接刷新 */
+let reloading = false;
+/** 页面正在卸载（刷新 / 关闭 / 被 Safari 重新加载） */
+let unloading = false;
+
+/**
+ * 页面卸载时酒馆会停止流式接收并保存半截回复。若生成还托管在服务器上没收完，
+ * 这次保存只会留下半截内容（还可能覆盖别的页面补回的完整回复），所以拦下来；
+ * 完整回复留在服务器上，下次打开聊天时补回。被别的页面补回后（reloading）同理。
+ */
+function shouldBlockChatSave(url) {
+    if (!/^\/api\/chats\/(group\/)?save$/.test(url.pathname)) return false;
+    if (reloading) return true;
+    return unloading && [...liveStreams].some(l => !l.finished);
+}
+function onTakenOver() {
+    if (!reloading) {
+        reloading = true;
+        toastr.info('这条回复已在另一个页面补回，正在刷新…');
+        setTimeout(() => location.reload(), 800);
+    }
+    return new Promise(() => {}); // 让酒馆一直等着，刷新前不会走到保存
+}
+
+/** 拉取服务端任务的输出（断线自动续传），包装成酒馆能直接用的 Response */
+async function streamTask(taskId, signal) {
+    const q = (offset) => `?client=${encodeURIComponent(clientId)}${offset === undefined ? '' : `&offset=${offset}`}`;
+    const meta = async () => (await originalFetch(`${PLUGIN}/meta/${taskId}${q()}`, { headers: ctx().getRequestHeaders() })).json();
+
+    const live = { offset: 0, conn: null, userAborted: false, finished: false, kick: () => live.conn?.abort() };
     liveStreams.add(live);
 
     const onAbort = () => {
+        if (unloading) return; // 页面卸载时酒馆取消请求，不是用户点「停止」
         live.userAborted = true;
         live.conn?.abort();
-        originalFetch(`${PLUGIN}/abort/${taskId}`, { method: 'POST', headers: ctx().getRequestHeaders() }).catch(() => {});
+        // 页面刷新 / 关闭时酒馆也会取消请求，那不是用户点了「停止」，服务器上的生成不能跟着中止。
+        // 延迟一下再通知服务器：页面正在卸载的话，这个定时器根本不会执行。
+        setTimeout(() => {
+            originalFetch(`${PLUGIN}/abort/${taskId}`, { method: 'POST', headers: ctx().getRequestHeaders() }).catch(() => {});
+        }, 250);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -167,11 +221,12 @@ async function hostedFetch(target, init) {
             await waitVisible();
             live.conn = new AbortController();
             try {
-                const r = await originalFetch(`${PLUGIN}/stream/${taskId}?offset=${live.offset}`, {
+                const r = await originalFetch(`${PLUGIN}/stream/${taskId}${q(live.offset)}`, {
                     headers: ctx().getRequestHeaders(),
                     cache: 'no-store',
                     signal: live.conn.signal,
                 });
+                if (r.status === 409) throw Object.assign(new Error('taken over'), { takenOver: true });
                 if (r.status === 404) throw Object.assign(new Error('后台任务已过期或不存在'), { fatal: true });
                 if (r.status === 202) { // 上游还没出响应头：稍等再问，不计入失败次数
                     attempt = -1;
@@ -182,7 +237,7 @@ async function hostedFetch(target, init) {
                 return r;
             } catch (e) {
                 if (live.userAborted) throw abortError();
-                if (e.fatal || attempt >= 30) throw e;
+                if (e.fatal || e.takenOver || attempt >= 30) throw e;
                 await sleep(Math.min(500 * 2 ** attempt, 5000));
             }
         }
@@ -193,6 +248,7 @@ async function hostedFetch(target, init) {
         first = await connect();
     } catch (e) {
         done();
+        if (e.takenOver) return onTakenOver();
         throw e;
     }
     const status = Number(first.headers.get('X-KA-Status')) || 502;
@@ -207,9 +263,9 @@ async function hostedFetch(target, init) {
         idleTimer = setTimeout(async () => {
             if (live.conn !== armedConn) return; // 已经换了新连接，旧定时器作废
             try {
-                const m = await (await originalFetch(`${PLUGIN}/meta/${taskId}`, { headers: ctx().getRequestHeaders() })).json();
+                const m = await meta();
                 if (live.conn !== armedConn) return;
-                if (m.total > live.offset || m.status !== 'running') live.kick();
+                if (m.total > live.offset || m.status !== 'running' || m.claimedByOther) live.kick();
                 else armIdle();
             } catch { if (live.conn === armedConn) armIdle(); }
         }, 40_000);
@@ -228,16 +284,27 @@ async function hostedFetch(target, init) {
                         return;
                     }
                     // 这一段连接结束了：是真的完成，还是被代理 / 系统掐断？
-                    const m = await (await originalFetch(`${PLUGIN}/meta/${taskId}`, { headers: ctx().getRequestHeaders() })).json();
+                    const m = await meta();
+                    if (m.claimedByOther) throw Object.assign(new Error('taken over'), { takenOver: true });
                     if (m.status !== 'running' && live.offset >= m.total) {
                         if (m.status === 'aborted') throw abortError();
+                        live.finished = true;
                         clearTimeout(idleTimer);
                         done();
                         controller.close();
-                        originalFetch(`${PLUGIN}/ack/${taskId}`, { method: 'POST', headers: ctx().getRequestHeaders() }).catch(() => {});
+                        originalFetch(`${PLUGIN}/ack/${taskId}`, {
+                            method: 'POST',
+                            headers: ctx().getRequestHeaders(),
+                            body: JSON.stringify({ clientId }),
+                        }).catch(() => {});
                         return;
                     }
                 } catch (e) {
+                    if (e?.takenOver) {
+                        clearTimeout(idleTimer);
+                        done();
+                        return onTakenOver();
+                    }
                     if (live.userAborted || e?.name === 'AbortError' && !live.conn?.signal.aborted) {
                         clearTimeout(idleTimer);
                         done();
@@ -259,6 +326,7 @@ async function hostedFetch(target, init) {
                 } catch (e) {
                     clearTimeout(idleTimer);
                     done();
+                    if (e?.takenOver) return onTakenOver();
                     controller.error(e);
                     return;
                 }
@@ -276,21 +344,102 @@ async function hostedFetch(target, init) {
 
 function installFetchProxy() {
     window.fetch = async function (input, init) {
-        {
-            const s = settings();
-            if (!(s.enabled && s.hostOnServer && state.serverOk) || !init || typeof init.body !== 'string') {
-                return originalFetch(input, init);
+        if (reloading || unloading) {
+            const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+            if (raw && shouldBlockChatSave(new URL(raw, location.href))) {
+                console.log(LOG, 'blocked chat save of a partial reply; it stays on the server for recovery');
+                return new Response(JSON.stringify({ result: 'ok' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
-            const method = String(init.method || 'GET').toUpperCase();
-            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
-            if (method !== 'POST' || !rawUrl) return originalFetch(input, init);
-            const url = new URL(rawUrl, location.href);
-            if (url.origin !== location.origin || !TARGETS.has(url.pathname)) return originalFetch(input, init);
-
-            const hosted = await hostedFetch(url.pathname, init);
-            return hosted ?? originalFetch(input, init);
         }
+        const s = settings();
+        if (!(s.enabled && s.hostOnServer && state.serverOk) || !init || typeof init.body !== 'string') {
+            return originalFetch(input, init);
+        }
+        const method = String(init.method || 'GET').toUpperCase();
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+        if (method !== 'POST' || !rawUrl) return originalFetch(input, init);
+        const url = new URL(rawUrl, location.href);
+        if (url.origin !== location.origin || !TARGETS.has(url.pathname)) return originalFetch(input, init);
+
+        // 补回：这次生成是为了重放服务器上已有的结果，不发起新的生成
+        const replay = state.replay;
+        if (replay && state.generating && url.pathname === replay.target) {
+            state.replay = null;
+            let wantStream = null;
+            try { wantStream = JSON.parse(init.body)?.stream === true; } catch { /* ignore */ }
+            if (wantStream === replay.stream) {
+                state.hostedThisGen = true;
+                return streamTask(replay.id, init.signal);
+            }
+            console.warn(LOG, 'replay skipped: stream setting changed');
+        }
+
+        const hosted = await hostedFetch(url.pathname, init);
+        return hosted ?? originalFetch(input, init);
     };
+}
+
+/* ================================================================== */
+/* 页面刷新 / 新开标签页后，补回服务器上已完成（或仍在生成）的回复         */
+/* ================================================================== */
+
+let recovering = false;
+
+async function waitOnline(timeoutMs) {
+    const t0 = Date.now();
+    while (ctx().onlineStatus === 'no_connection') {
+        if (Date.now() - t0 > timeoutMs) return false;
+        await sleep(500);
+    }
+    return true;
+}
+
+async function tryRecover() {
+    const s = settings();
+    if (recovering || reloading || state.generating || !state.serverOk || !s.enabled || !s.hostOnServer) return;
+    recovering = true;
+    try {
+        const c = ctx();
+        const chatId = String(c.getCurrentChatId?.() ?? '');
+        const chat = c.chat || [];
+        const last = chat[chat.length - 1];
+        // 只处理「最后一条是用户消息、AI 回复缺失」的单人聊天
+        if (!chatId || c.groupId || !last?.is_user) return;
+
+        const r = await originalFetch(`${PLUGIN}/pending?client=${encodeURIComponent(clientId)}`, { headers: c.getRequestHeaders(), cache: 'no-store' });
+        if (!r.ok) return;
+        const task = (await r.json()).find(t => t.anchor && t.anchor.chatId === chatId && !t.anchor.groupId &&
+            ['normal', 'regenerate'].includes(t.anchor.type) &&
+            t.anchor.userIdx === chat.length - 1 && t.anchor.userSendDate === String(last.send_date ?? ''));
+        if (!task) return;
+
+        if (!(await waitOnline(20_000))) {
+            toastr.warning('检测到后台已完成的回复：连接 API 后会自动补回');
+            const ev = c.eventTypes || c.event_types;
+            const once = () => { c.eventSource.removeListener?.(ev.ONLINE_STATUS_CHANGED, once); setTimeout(tryRecover, 500); };
+            c.eventSource.on(ev.ONLINE_STATUS_CHANGED, once);
+            return;
+        }
+        // 等待期间用户可能已经切了聊天或开始新的生成
+        if (state.generating || String(ctx().getCurrentChatId?.() ?? '') !== chatId || ctx().chat?.length !== chat.length) return;
+
+        const claim = await originalFetch(`${PLUGIN}/claim/${task.id}`, {
+            method: 'POST',
+            headers: c.getRequestHeaders(),
+            body: JSON.stringify({ clientId }),
+        });
+        if (!claim.ok) return;
+
+        console.log(LOG, 'recovering task', task.id);
+        toastr.info(task.status === 'done' ? '正在补回后台已完成的回复…' : '正在接上后台仍在生成的回复…');
+        state.replay = { id: task.id, target: task.target, stream: task.stream };
+        await ctx().generate('regenerate');
+    } catch (e) {
+        console.warn(LOG, 'recover failed', e);
+    } finally {
+        state.replay = null;
+        recovering = false;
+    }
 }
 
 let lastDetect = 0;
@@ -498,6 +647,8 @@ function bindSettings(root) {
     c.eventSource.on(ev.GENERATION_STARTED, onGenerationStarted);
     c.eventSource.on(ev.GENERATION_ENDED, () => finish('ended'));
     c.eventSource.on(ev.GENERATION_STOPPED, () => finish('stopped'));
+    // 打开 / 切换聊天后检查：有没有回复还留在服务器上、没进聊天记录（例如点通知后页面被刷新）
+    c.eventSource.on(ev.CHAT_CHANGED, () => setTimeout(tryRecover, 800));
 
     document.addEventListener('visibilitychange', () => {
         reportVisibility();
@@ -508,9 +659,20 @@ function bindSettings(root) {
         if (state.generating) acquireWakeLock(); // 切后台时系统会自动释放屏幕常亮，回来重新申请
     });
     window.addEventListener('pagehide', reportVisibility);
+    // 捕获阶段注册：要赶在酒馆自己的 beforeunload（停止流式并保存）之前把标记设上
+    window.addEventListener('beforeunload', () => {
+        unloading = true;
+        // 酒馆可能弹「确定离开？」而用户选择留下：3 秒后复位（真卸载的话这个定时器不会执行）
+        setTimeout(() => { unloading = false; }, 3000);
+    }, true);
+    window.addEventListener('pageshow', (e) => { if (e.persisted) unloading = false; }); // 从往返缓存恢复
+
+    // 测试用：主动切断所有托管连接（模拟 iOS 切后台时连接被掐断）
+    globalThis.__stKeepAlive = { kickAll: () => { for (const l of liveStreams) l.kick(); } };
     window.addEventListener('online', maybeRedetect);
 
     await detectServer();
     reportVisibility();
+    setTimeout(tryRecover, 800);
     console.log(LOG, 'loaded', { serverHosted: state.serverOk });
 })();
