@@ -487,8 +487,20 @@ function updateServerHint() {
     const el = document.getElementById('ka_server_hint');
     if (!el) return;
     el.textContent = state.serverOk
-        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成'
+        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成（完成后服务器暂存结果 30 分钟，请在此期间切回页面查收）'
         : '❌ 未检测到服务端插件（见 README 安装步骤）；目前只能用下方的音频后备方案';
+    updateFallbackSection();
+}
+
+/** 服务端托管生效时，后备音频设置用不上：置灰并说明，避免误以为要填 */
+function updateFallbackSection() {
+    const box = document.getElementById('ka_fallback');
+    if (!box) return;
+    const hosted = state.serverOk && settings().hostOnServer;
+    box.classList.toggle('ka-inactive', hosted);
+    box.querySelectorAll('input, select').forEach(el => { el.disabled = hosted; });
+    const note = document.getElementById('ka_fallback_note');
+    if (note) note.style.display = hosted ? '' : 'none';
 }
 
 function settingsHtml() {
@@ -528,7 +540,9 @@ function settingsHtml() {
       </label>
       <div class="ka-buttons"><div class="menu_button" id="ka_test_bark">测试 Bark</div></div>
 
+      <div id="ka_fallback">
       <h4>后备：音频保活（仅在没有服务端插件时使用）</h4>
+      <small class="ka-hint" id="ka_fallback_note" style="display:none">当前已由服务端托管，以下设置不生效，无需填写。</small>
       <label>模式
         <select class="text_pole" data-k="audioMode">
           <option value="off">关闭（推荐）</option>
@@ -538,6 +552,7 @@ function settingsHtml() {
       </label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOnStop"> 手动停止也推送（仅后备方案）</label>
       <label>最长保活（分钟）<input class="text_pole" type="number" min="1" max="120" data-k="maxMinutes"></label>
+      </div>
     </div>
   </div>
 </div>`;
@@ -553,6 +568,7 @@ function bindSettings(root) {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
             if (k === 'audioMode') audioUnlocked = false;
+            if (k === 'hostOnServer') updateFallbackSection();
         });
     });
 
