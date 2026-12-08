@@ -28,7 +28,7 @@ const TARGETS = new Set([
     '/api/novelai/generate',
 ]);
 
-const DONE_TTL_MS = 30 * 60_000;     // 完成后缓存保留 30 分钟
+const DONE_TTL_MS = 120 * 60_000;     // 完成后缓存保留 120 分钟
 const MAX_RUN_MS = 30 * 60_000;      // 单个任务最长运行 30 分钟
 const MAX_RUNNING_PER_USER = 8;
 const PREVIEW_KEEP = 600;            // 用于 Bark 预览的正文最多保留字符数
