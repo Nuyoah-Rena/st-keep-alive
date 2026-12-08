@@ -56,6 +56,7 @@ const abortError = () => new DOMException('The user aborted a request.', 'AbortE
 const clientId = (globalThis.crypto?.randomUUID?.() ??
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`);
 
+const LOCAL_BARK_KEY = 'st_ka_local_bark_key';
 let settingsRef = null;
 function settings() {
     const store = ctx().extensionSettings;
@@ -63,6 +64,10 @@ function settings() {
     const obj = store[MODULE] && typeof store[MODULE] === 'object' ? store[MODULE] : {};
     for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in obj)) obj[k] = v;
     for (const k of LEGACY_KEYS) delete obj[k];
+    try {
+        const localKey = localStorage.getItem(LOCAL_BARK_KEY);
+        if (localKey !== null) obj.barkKey = localKey;
+    } catch { /* ignore */ }
     store[MODULE] = settingsRef = obj;
     return obj;
 }
@@ -116,7 +121,6 @@ async function notifyIcon() {
     if (!s.barkIcon) return null;
     const custom = String(s.barkIconUrl || '').trim();
     if (custom) return /^https?:\/\/\S+$/i.test(custom) ? { url: custom } : null;
-    if (s.barkPrivacy) return null;
     const src = currentAvatarSrc();
     if (!src) return null;
     try {
@@ -729,6 +733,7 @@ function bindSettings(root) {
         else el.value = s[k];
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
+            if (k === 'barkKey') { try { localStorage.setItem(LOCAL_BARK_KEY, String(el.value || '').trim()); } catch { /* ignore */ } }
             ctx().saveSettingsDebounced();
             if (k === 'barkPrivacy' || k === 'barkIcon' || k === 'barkRemindEnabled') updatePrivacyUI();
         });
