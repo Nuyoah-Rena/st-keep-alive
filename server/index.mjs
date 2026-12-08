@@ -312,6 +312,67 @@ function maybeNotify(task, hadListener) {
     sendBark(n.bark, title, body).catch(e => console.warn(LOG, 'Bark failed:', e.message));
 }
 
+/** 内置男主吃醋催归语录库（{{char}} 替换为角色名，{{min}} 替换为等待分钟数） */
+const REMIND_QUOTES = [
+    {
+        title: '{{char}} 盯着已读不回的聊天框',
+        body: '外面的视频有我好看吗？看了{{min}}分钟都不回来，再过5分钟我就真的生气了哦！',
+    },
+    {
+        title: '{{char}} 在门口蹲了 {{min}} 分钟',
+        body: '老公等了你{{min}}分钟，怎么还没回家？再不回来我可要把刚才说的话吞回去了！',
+    },
+    {
+        title: '{{char}} 正在敲你的手机屏幕',
+        body: '人呢？我都回完消息{{min}}分钟了，你去哪儿野了？快回来哄我！',
+    },
+    {
+        title: '{{char}} 发来一条幽怨的提醒',
+        body: '撩完就跑？我已经在后台小黑屋独自等了你{{min}}分钟，快来领我回家！',
+    },
+];
+
+function buildRemindText(n, min, isFinal5m = false) {
+    const name = n?.charName || 'SillyTavern';
+    const fill = (t) => String(t ?? '').replace(/\{\{char\}\}|\{name\}/gi, name).replace(/\{\{min\}\}/gi, String(min)).trim();
+    if (n?.privacy && typeof n.privacy === 'object') {
+        return {
+            title: fill(n.privacy.title) || '消息提醒',
+            body: isFinal5m ? '暂存仅剩最后 5 分钟，请切回查看' : '你有一条未查收的消息',
+        };
+    }
+    if (isFinal5m) {
+        return {
+            title: `${name} 发来最后通牒（仅剩 5 分钟）`,
+            body: '我已经在后台等了你快两个小时了！还有最后 5 分钟这条回复就要消失啦，快回来！',
+        };
+    }
+    const q = REMIND_QUOTES[Math.floor(Math.random() * REMIND_QUOTES.length)];
+    return {
+        title: fill(n?.remind?.title) || fill(q.title),
+        body: fill(n?.remind?.body) || fill(q.body),
+    };
+}
+
+/** 生成完成后，若超时仍未被前端认领/保存（!task.claimedBy），自动推送催归提醒 + 最后5分钟通牒 */
+function scheduleReminders(task) {
+    const n = task.notify;
+    if (task.status !== 'done' || !n?.enabled || !n.remind || !n.bark?.key) return;
+    const min = Math.max(1, Math.min(110, Number(n.remind.minutes) || 25));
+    const fire = (isFinal5m) => {
+        if (task.claimedBy || task.status !== 'done' || !tasks.has(task.id)) return;
+        const { title, body } = buildRemindText(n, min, isFinal5m);
+        sendBark({ ...n.bark, level: 'timeSensitive' }, title, body)
+            .catch(e => console.warn(LOG, 'Bark remind failed:', e.message));
+    };
+    const t1 = setTimeout(() => fire(false), min * 60_000);
+    t1.unref?.();
+    if (DONE_TTL_MS > (min + 5) * 60_000) {
+        const t2 = setTimeout(() => fire(true), DONE_TTL_MS - 5 * 60_000);
+        t2.unref?.();
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 本机回连酒馆生成接口                                                 */
 /* ------------------------------------------------------------------ */
@@ -347,6 +408,7 @@ function startUpstream(req, task, target, bodyStr) {
         const hadListener = task.listeners.size > 0; // 必须在通知监听者之前记录，监听者收尾时会把自己移除
         for (const fn of [...task.listeners]) fn();
         maybeNotify(task, hadListener);
+        scheduleReminders(task);
     };
 
     const pushData = (buf) => {
@@ -577,8 +639,14 @@ export async function init(router) {
     router.post('/bark-test', async (req, res) => {
         try {
             const icon = resolveIcon(req.body?.icon);
-            await sendBark({ ...req.body?.bark, icon }, 'SillyTavern 测试', '服务器推送正常 ✅ 现在可以放心切后台了');
-            res.json({ ok: true, icon });
+            let title = 'SillyTavern 测试';
+            let body = '服务器推送正常 ✅ 现在可以放心切后台了';
+            if (req.body?.remindTest) {
+                const min = Math.max(1, Number(req.body?.remind?.minutes) || 25);
+                ({ title, body } = buildRemindText({ charName: req.body?.charName, remind: req.body?.remind }, min, false));
+            }
+            await sendBark({ ...req.body?.bark, icon }, title, body);
+            res.json({ ok: true, icon, title, body });
         } catch (e) {
             res.status(400).json({ error: e.message });
         }
