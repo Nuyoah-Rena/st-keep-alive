@@ -260,26 +260,29 @@ function cleanText(s) {
  * @param {object} bark { server, key, group, sound, level, url }
  */
 async function sendBark(bark, title, body) {
-    if (!bark?.key) throw new Error('Bark key is empty');
+    const keys = String(bark?.key || '').split(/[\s,，]+/).map(k => k.trim()).filter(Boolean);
+    if (!keys.length) throw new Error('Bark key is empty');
     const server = String(bark.server || 'https://api.day.app').trim().replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(server)) throw new Error('Bark server must start with http(s)://');
-    const payload = {
-        device_key: String(bark.key).trim(),
-        title: String(title || 'SillyTavern').slice(0, 120),
-        body: String(body || ' ').slice(0, 500),
-    };
-    if (bark.group) payload.group = String(bark.group);
-    if (bark.sound) payload.sound = String(bark.sound);
-    if (bark.level && bark.level !== 'active') payload.level = String(bark.level);
-    if (bark.url) payload.url = String(bark.url);
-    if (bark.icon) payload.icon = String(bark.icon);
-    const r = await fetch(`${server}/push`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10_000),
-    });
-    if (!r.ok) throw new Error(`Bark HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    await Promise.all(keys.map(async (device_key) => {
+        const payload = {
+            device_key,
+            title: String(title || 'SillyTavern').slice(0, 120),
+            body: String(body || ' ').slice(0, 500),
+        };
+        if (bark.group) payload.group = String(bark.group);
+        if (bark.sound) payload.sound = String(bark.sound);
+        if (bark.level && bark.level !== 'active') payload.level = String(bark.level);
+        if (bark.url) payload.url = String(bark.url);
+        if (bark.icon) payload.icon = String(bark.icon);
+        const r = await fetch(`${server}/push`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10_000),
+        });
+        if (!r.ok) throw new Error(`Bark HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    }));
 }
 
 function maybeNotify(task, hadListener) {
@@ -520,7 +523,7 @@ export async function init(router) {
             aborted: false,
             createdAt: Date.now(),
             updatedAt: Date.now(),
-            notify: notify && typeof notify === 'object' ? { ...notify, bark: { ...notify.bark, icon: resolveIcon(notify.privacy ? { url: notify.icon?.url } : notify.icon) } } : null,
+            notify: notify && typeof notify === 'object' ? { ...notify, bark: { ...notify.bark, icon: resolveIcon(notify.icon) } } : null,
             preview: '',
             anchor: cleanAnchor(anchor),
             stream: (() => { try { return JSON.parse(body)?.stream === true; } catch { return false; } })(),
