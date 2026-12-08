@@ -540,7 +540,7 @@ export async function init(router) {
         const task = tasks.get(String(req.params.id));
         if (task && task.user === userOf(req) && task.status !== 'running') {
             task.claimedBy ||= cleanClientId(req.body?.clientId) || '_acked';
-            task.chunks = []; // 已完整收下，内容不再需要，释放内存
+            // 内容保留到过期时自动清理
         }
         res.json({ ok: true });
     });
@@ -550,7 +550,7 @@ export async function init(router) {
         const me = cleanClientId(req.query.client);
         const list = [];
         for (const t of tasks.values()) {
-            if (t.user !== userOf(req) || !t.anchor || t.claimedBy || t.clientId === me) continue;
+            if (t.user !== userOf(req) || !t.anchor || t.claimedBy) continue;
             if (t.status !== 'done' && t.status !== 'running') continue;
             if (ownerActive(t)) continue;
             list.push({ id: t.id, anchor: t.anchor, target: t.target, stream: t.stream, status: t.status });

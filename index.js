@@ -149,6 +149,24 @@ const state = {
 /** 正在续传的托管流，回到前台时要逐个踢一下 */
 const liveStreams = new Set();
 
+/** 已收完但聊天还没保存的任务：taskId → chatId */
+const unacked = new Map();
+function ackSaved() {
+    const c = ctx();
+    const last = c.chat?.[c.chat.length - 1];
+    if (!last || last.is_user) return; // 回复还没进聊天
+    const chatId = String(c.getCurrentChatId?.() ?? '');
+    for (const [taskId, id] of unacked) {
+        if (id !== chatId) continue;
+        unacked.delete(taskId);
+        originalFetch(`${PLUGIN}/ack/${taskId}`, {
+            method: 'POST',
+            headers: c.getRequestHeaders(),
+            body: JSON.stringify({ clientId }),
+        }).catch(() => {});
+    }
+}
+
 /* ================================================================== */
 /* 服务端托管 + 断线续传                                                */
 /* ================================================================== */
@@ -356,11 +374,8 @@ async function streamTask(taskId, signal) {
                         clearTimeout(idleTimer);
                         done();
                         controller.close();
-                        originalFetch(`${PLUGIN}/ack/${taskId}`, {
-                            method: 'POST',
-                            headers: ctx().getRequestHeaders(),
-                            body: JSON.stringify({ clientId }),
-                        }).catch(() => {});
+                        
+                        unacked.set(taskId, String(ctx().getCurrentChatId?.() ?? ''));
                         return;
                     }
                 } catch (e) {
@@ -416,6 +431,12 @@ function installFetchProxy() {
             }
         }
         const s = settings();
+        const saveUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+        if (unacked.size && saveUrl && new URL(saveUrl, location.href).pathname === '/api/chats/save') {
+            const res = await originalFetch(input, init);
+            if (res.ok) ackSaved();
+            return res;
+        }
         if (!(s.enabled && s.hostOnServer && state.serverOk) || !init || typeof init.body !== 'string') {
             return originalFetch(input, init);
         }
@@ -490,7 +511,7 @@ async function tryRecover() {
 
         const r = await originalFetch(`${PLUGIN}/pending?client=${encodeURIComponent(clientId)}`, { headers: c.getRequestHeaders(), cache: 'no-store' });
         if (!r.ok) return;
-        const task = (await r.json()).find(t => t.anchor && t.anchor.chatId === chatId && !t.anchor.groupId &&
+        const task = (await r.json()).reverse().find(t => t.anchor && t.anchor.chatId === chatId && !t.anchor.groupId &&
             ['normal', 'regenerate'].includes(t.anchor.type) &&
             t.anchor.userIdx === chat.length - 1 && t.anchor.userSendDate === String(last.send_date ?? ''));
         if (!task) return;
@@ -746,6 +767,7 @@ function bindSettings(root) {
         // 回到前台：主动踢掉可能已经半死的连接，立即续传
         for (const live of liveStreams) live.kick();
         maybeRedetect();
+        setTimeout(tryRecover, 1500);
         if (state.generating) acquireWakeLock(); // 切后台时系统会自动释放屏幕常亮，回来重新申请
     });
     window.addEventListener('pagehide', reportVisibility);
