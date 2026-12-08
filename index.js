@@ -36,7 +36,11 @@ const DEFAULTS = Object.freeze({
     barkGroup: 'SillyTavern',
     barkSound: '',
     barkLevel: 'active',
-    barkOpenUrl: true,
+    barkOpenUrl: false,
+    barkRemindEnabled: true,         // 超时未查收发送男主催归提醒 + 最后5分钟通牒
+    barkRemindMinutes: 25,           // 多少分钟没回来就发催归（默认 25 分钟）
+    barkRemindTitle: '',             // 自定义催归标题（留空则随机内置几套话术）
+    barkRemindBody: '',              // 自定义催归内容（留空则随机内置几套话术）
 });
 
 /** 旧版本留下的设置项（已移除的音频后备方案），读到就删掉 */
@@ -213,6 +217,7 @@ async function hostedFetch(target, init) {
         previewLen: s.barkPreviewLen,
         charName: ctx().groupId ? (ctx().groups?.find(g => g.id === ctx().groupId)?.name || '群聊') : (ctx().name2 || ''),
         privacy: s.barkPrivacy ? { title: s.barkCustomTitle, body: s.barkCustomBody } : null,
+        remind: s.barkRemindEnabled ? { minutes: s.barkRemindMinutes, title: s.barkRemindTitle, body: s.barkRemindBody } : null,
         bark: barkConfig(),
     };
     if (notify.enabled) notify.icon = await notifyIcon();
@@ -432,7 +437,7 @@ function installFetchProxy() {
         }
         const s = settings();
         const saveUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
-        if (unacked.size && saveUrl && new URL(saveUrl, location.href).pathname === '/api/chats/save') {
+        if (unacked.size && saveUrl && /^\/api\/chats\/(group\/)?save$/.test(new URL(saveUrl, location.href).pathname)) {
             const res = await originalFetch(input, init);
             if (res.ok) ackSaved();
             return res;
@@ -635,6 +640,8 @@ function updatePrivacyUI() {
     const len = document.getElementById('ka_preview_len');
     const iconFields = document.getElementById('ka_icon_fields');
     if (iconFields) iconFields.style.display = settings().barkIcon ? '' : 'none';
+    const remindFields = document.getElementById('ka_remind_fields');
+    if (remindFields) remindFields.style.display = settings().barkRemindEnabled ? '' : 'none';
     const warn = document.getElementById('ka_privacy_warn');
     if (fields) fields.style.display = on ? '' : 'none';
     if (len) len.style.display = on ? 'none' : '';
@@ -646,7 +653,7 @@ function updateServerHint() {
     const el = document.getElementById('ka_server_hint');
     if (!el) return;
     el.textContent = state.serverOk
-        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成（完成后服务器暂存结果 30 分钟，请在此期间切回页面查收）'
+        ? '✅ 已检测到服务端插件：切后台、看视频都不会中断生成（完成后服务器暂存结果 2 小时，请在此期间切回页面查收）'
         : '❌ 未检测到服务端插件（见 README 安装步骤）：切后台会中断生成，也无法推送 Bark';
 }
 
@@ -698,7 +705,17 @@ function settingsHtml() {
           <option value="passive">passive（静默进通知中心）</option>
         </select>
       </label>
-      <div class="ka-buttons"><div class="menu_button" id="ka_test_bark">测试 Bark</div></div>
+      <label class="checkbox_label"><input type="checkbox" data-k="barkRemindEnabled"> 超时未回家发送男主催归提醒（+ 过期前 5 分钟最后通牒）</label>
+      <div id="ka_remind_fields">
+        <label>催归等待时间（分钟）<input class="text_pole" type="number" min="1" max="110" data-k="barkRemindMinutes"></label>
+        <label>自定义催归标题（可选，留空随机内置几套吃醋话术）<input class="text_pole" type="text" data-k="barkRemindTitle" placeholder="如：{{char}} 盯着已读不回的聊天框"></label>
+        <label>自定义催归内容（可选，留空随机内置几套吃醋话术）<input class="text_pole" type="text" data-k="barkRemindBody" placeholder="如：外面的视频有我好看吗？看了{{min}}分钟都不回来…"></label>
+        <small class="ka-hint">留空会自动从内置的 4 套怨夫/吃醋语录里随机抽一条（可用 {{char}} 代表角色名、{{min}} 代表分钟数）；距离 2 小时缓存销毁仅剩最后 5 分钟时还会再发一条最后通牒。</small>
+      </div>
+      <div class="ka-buttons">
+        <div class="menu_button" id="ka_test_bark">测试 Bark</div>
+        <div class="menu_button" id="ka_test_remind">测试催归语录</div>
+      </div>
     </div>
   </div>
 </div>`;
@@ -713,7 +730,7 @@ function bindSettings(root) {
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
             ctx().saveSettingsDebounced();
-            if (k === 'barkPrivacy' || k === 'barkIcon') updatePrivacyUI();
+            if (k === 'barkPrivacy' || k === 'barkIcon' || k === 'barkRemindEnabled') updatePrivacyUI();
         });
     });
 
@@ -721,21 +738,32 @@ function bindSettings(root) {
         toastr.info((await detectServer()) ? '已连接服务端插件' : '仍未检测到服务端插件');
     });
 
-    root.querySelector('#ka_test_bark').addEventListener('click', async () => {
+    const sendTest = async (remindTest) => {
         try {
             if (!state.serverOk) throw new Error('未检测到服务端插件：Bark 由服务器推送，请先安装服务端插件');
+            const s = settings();
+            const charName = ctx().groupId ? (ctx().groups?.find(g => g.id === ctx().groupId)?.name || '群聊') : (ctx().name2 || '男主');
             const r = await originalFetch(`${PLUGIN}/bark-test`, {
                 method: 'POST',
                 headers: ctx().getRequestHeaders(),
-                body: JSON.stringify({ bark: barkConfig(), icon: await notifyIcon() }),
+                body: JSON.stringify({
+                    bark: barkConfig(),
+                    icon: await notifyIcon(),
+                    remindTest,
+                    charName,
+                    remind: { minutes: s.barkRemindMinutes, title: s.barkRemindTitle, body: s.barkRemindBody },
+                }),
             });
             const j = await r.json();
             if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-            toastr.success(j.icon ? '服务器已推送（带头像），请查看手机通知' : '服务器已推送，请查看手机通知');
+            toastr.success(j.icon ? '服务器已推送（带角色头像），请查看手机通知' : '服务器已推送，请查看手机通知');
         } catch (e) {
             toastr.error(String(e.message || e));
         }
-    });
+    };
+
+    root.querySelector('#ka_test_bark').addEventListener('click', () => sendTest(false));
+    root.querySelector('#ka_test_remind').addEventListener('click', () => sendTest(true));
 }
 
 /* ================================================================== */
