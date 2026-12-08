@@ -786,5 +786,7 @@ function bindSettings(root) {
     await detectServer();
     reportVisibility();
     setTimeout(tryRecover, 800);
+    setTimeout(tryRecover, 3000);
+    setTimeout(tryRecover, 6000);
     console.log(LOG, 'loaded', { serverHosted: state.serverOk });
 })();
