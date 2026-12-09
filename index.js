@@ -25,7 +25,8 @@ const DEFAULTS = Object.freeze({
     wakeLock: true,            // 前台时阻止自动锁屏
     barkEnabled: false,
     barkServer: 'https://api.day.app',
-    barkKey: '',
+    barkKey1: '',
+    barkKey2: '',
     barkOnlyHidden: true,
     barkPreviewLen: 80,
     barkPrivacy: false,              // 隐私模式：通知不显示正文
@@ -56,18 +57,36 @@ const abortError = () => new DOMException('The user aborted a request.', 'AbortE
 const clientId = (globalThis.crypto?.randomUUID?.() ??
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`);
 
-const LOCAL_BARK_KEY = 'st_ka_local_bark_key';
+const LOCAL_BARK_DEVS = 'st_ka_local_bark_devs';
+function getLocalDevs() {
+    try {
+        const d = JSON.parse(localStorage.getItem(LOCAL_BARK_DEVS) || 'null');
+        if (d && typeof d === 'object') return { dev1: !!d.dev1, dev2: !!d.dev2 };
+    } catch { /* ignore */ }
+    return { dev1: false, dev2: false };
+}
+function setLocalDev(k, v) {
+    const d = getLocalDevs();
+    d[k] = !!v;
+    try { localStorage.setItem(LOCAL_BARK_DEVS, JSON.stringify(d)); } catch { /* ignore */ }
+}
+function activeBarkKey() {
+    const s = settings();
+    const d = getLocalDevs();
+    const keys = [];
+    if (d.dev1 && String(s.barkKey1 || '').trim()) keys.push(String(s.barkKey1).trim());
+    if (d.dev2 && String(s.barkKey2 || '').trim()) keys.push(String(s.barkKey2).trim());
+    return keys.join(',');
+}
+
 let settingsRef = null;
 function settings() {
     const store = ctx().extensionSettings;
     if (settingsRef && store[MODULE] === settingsRef) return settingsRef;
     const obj = store[MODULE] && typeof store[MODULE] === 'object' ? store[MODULE] : {};
+    if (!('barkKey1' in obj) && obj.barkKey) obj.barkKey1 = obj.barkKey;
     for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in obj)) obj[k] = v;
     for (const k of LEGACY_KEYS) delete obj[k];
-    try {
-        const localKey = localStorage.getItem(LOCAL_BARK_KEY);
-        if (localKey !== null) obj.barkKey = localKey;
-    } catch { /* ignore */ }
     store[MODULE] = settingsRef = obj;
     return obj;
 }
@@ -136,7 +155,7 @@ function barkConfig() {
     const s = settings();
     return {
         server: s.barkServer,
-        key: s.barkKey,
+        key: activeBarkKey(),
         group: s.barkGroup,
         sound: s.barkSound,
         level: s.barkLevel,
@@ -215,7 +234,7 @@ async function hostedFetch(target, init) {
 
     const notify = {
         // 每次生成只为第一个请求推送，避免生成途中夹带的其他请求重复通知
-        enabled: s.barkEnabled && !!s.barkKey && state.generating && !state.hostedThisGen &&
+        enabled: s.barkEnabled && !!activeBarkKey() && state.generating && !state.hostedThisGen &&
             !(state.genType === 'quiet' && s.ignoreQuiet),
         onlyHidden: s.barkOnlyHidden,
         previewLen: s.barkPreviewLen,
@@ -684,7 +703,10 @@ function settingsHtml() {
       <h4>Bark 通知</h4>
       <label class="checkbox_label"><input type="checkbox" data-k="barkEnabled"> 生成完成后推送</label>
       <label>服务器 <input class="text_pole" type="text" data-k="barkServer" placeholder="https://api.day.app"></label>
-      <label>Key <input class="text_pole" type="password" data-k="barkKey" placeholder="Bark App 里复制的 key"></label>
+      <label class="checkbox_label"><input type="checkbox" data-local="dev1"> 设备1：</label>
+      <label style="display:block"><input class="text_pole" type="password" data-k="barkKey1" placeholder="设备1 的 Bark Key"></label>
+      <label class="checkbox_label"><input type="checkbox" data-local="dev2"> 设备2：</label>
+      <label style="display:block"><input class="text_pole" type="password" data-k="barkKey2" placeholder="设备2 的 Bark Key"></label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOnlyHidden"> 仅在切到后台 / 锁屏时推送</label>
       <label class="checkbox_label"><input type="checkbox" data-k="ignoreQuiet"> 静默生成（摘要等）不推送</label>
       <label class="checkbox_label"><input type="checkbox" data-k="barkOpenUrl"> 点击通知打开酒馆</label>
@@ -734,10 +756,15 @@ function bindSettings(root) {
         else el.value = s[k];
         el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
             settings()[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
-            if (k === 'barkKey') { try { localStorage.setItem(LOCAL_BARK_KEY, String(el.value || '').trim()); } catch { /* ignore */ } }
             ctx().saveSettingsDebounced();
             if (k === 'barkPrivacy' || k === 'barkIcon' || k === 'barkRemindEnabled') updatePrivacyUI();
         });
+    });
+    const devs = getLocalDevs();
+    root.querySelectorAll('[data-local]').forEach(el => {
+        const k = el.dataset.local;
+        el.checked = !!devs[k];
+        el.addEventListener('change', () => setLocalDev(k, el.checked));
     });
 
     root.querySelector('#ka_redetect').addEventListener('click', async () => {
