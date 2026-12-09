@@ -509,7 +509,7 @@ async function waitOnline(timeoutMs) {
 
 async function tryRecover() {
     const s = settings();
-    if (recovering || reloading || state.generating || !state.serverOk || !s.enabled || !s.hostOnServer) return;
+    if (document.hidden || recovering || reloading || state.generating || !state.serverOk || !s.enabled || !s.hostOnServer) return;
     recovering = true;
     try {
         const c = ctx();
@@ -793,15 +793,35 @@ function bindSettings(root) {
     c.eventSource.on(ev.GENERATION_ENDED, () => finish('ended'));
     c.eventSource.on(ev.GENERATION_STOPPED, () => finish('stopped'));
     // 打开 / 切换聊天后检查：有没有回复还留在服务器上、没进聊天记录（例如点通知后页面被刷新）
-    c.eventSource.on(ev.CHAT_CHANGED, () => setTimeout(tryRecover, 800));
+    // 切后台时主动释放高耗显存的毛玻璃、动画与聊天图层绘制（保留滚动条位置不乱跳），回前台瞬间恢复
+    const sleepStyle = document.createElement('style');
+    sleepStyle.id = 'ka_bg_sleep_style';
+    sleepStyle.textContent =
+        'html.ka-bg-sleep #chat{visibility:hidden!important}' +
+        'html.ka-bg-sleep *,html.ka-bg-sleep *::before,html.ka-bg-sleep *::after{' +
+        'animation-play-state:paused!important;transition:none!important;' +
+        'backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+    document.head.appendChild(sleepStyle);
+
+    let recoverTimer = null;
+    const scheduleRecover = (ms) => {
+        clearTimeout(recoverTimer);
+        recoverTimer = setTimeout(tryRecover, ms);
+    };
+
+    c.eventSource.on(ev.CHAT_CHANGED, () => scheduleRecover(800));
 
     document.addEventListener('visibilitychange', () => {
         reportVisibility();
-        // 切后台瞬间立即主动断流装死（防 iOS 后台杀进程）；回到前台再次踢醒续传
+        document.documentElement.classList.toggle('ka-bg-sleep', document.hidden);
+        // 切后台瞬间立即主动断流装死 + 取消待命的补回定时器（防“看一眼就盖回去”在后台偷跑）
         for (const live of liveStreams) live.kick();
-        if (document.hidden) return;
+        if (document.hidden) {
+            clearTimeout(recoverTimer);
+            return;
+        }
         maybeRedetect();
-        setTimeout(tryRecover, 1500);
+        scheduleRecover(1500);
         if (state.generating) acquireWakeLock(); // 切后台时系统会自动释放屏幕常亮，回来重新申请
     });
     window.addEventListener('pagehide', reportVisibility);
