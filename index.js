@@ -349,6 +349,7 @@ async function streamTask(taskId, signal) {
     let idleTimer = null;
     const armIdle = () => {
         clearTimeout(idleTimer);
+        if (document.hidden) return;
         const armedConn = live.conn;
         // 40 秒没有新数据：问一下服务器，若服务器那边已经有更多数据，说明连接已经半死，重连
         idleTimer = setTimeout(async () => {
@@ -796,9 +797,9 @@ function bindSettings(root) {
 
     document.addEventListener('visibilitychange', () => {
         reportVisibility();
-        if (document.hidden) return;
-        // 回到前台：主动踢掉可能已经半死的连接，立即续传
+        // 切后台瞬间立即主动断流装死（防 iOS 后台杀进程）；回到前台再次踢醒续传
         for (const live of liveStreams) live.kick();
+        if (document.hidden) return;
         maybeRedetect();
         setTimeout(tryRecover, 1500);
         if (state.generating) acquireWakeLock(); // 切后台时系统会自动释放屏幕常亮，回来重新申请
